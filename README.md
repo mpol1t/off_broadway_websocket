@@ -31,6 +31,9 @@ HexDocs includes the API reference and focused guides:
 
 ## Installation
 
+The Gun and Cowlib versions in the lockfile require Erlang/OTP 27 or later.
+CI and releases use Elixir 1.19.5 on OTP 28.3.3.
+
 Add `off_broadway_websocket` to your list of dependencies in `mix.exs`:
 
 ```elixir

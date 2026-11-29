@@ -129,6 +129,7 @@ defmodule OffBroadwayWebSocket.State do
     frame_handler_init_state = Keyword.get(opts, :frame_handler_state, nil)
 
     %__MODULE__{
+      message_queue:      :queue.new(),
       min_demand:         min_demand,
       max_demand:         max_demand,
       ws_init_retry_opts: retry_opts,
