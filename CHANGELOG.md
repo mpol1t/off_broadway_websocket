@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [2.0.0] - 2026-11-29
+
+### Security
+
+- Require Gun 2.8 or later within the 2.x series, which requires Cowlib 2.22.0 or later.
+- Require `ssl_verify_fun` 1.1.9 or later within the 1.x series to pick up the hostname verification fix.
+
+### Changed
+
+- Require Elixir 1.17 and Erlang/OTP 27 or later. Upgrade older runtimes before installing this release.
+- Gun 2.8 defaults to a 32 KiB HTTP/2 header-list limit. Review explicit Gun options if your upstream requires larger header lists.
+- Preserve the connection error tuples returned by Gun and initialize the producer's message queue in the state constructor.
+
 ## [1.2.2] - 2026-07-14
 
 ### Changed

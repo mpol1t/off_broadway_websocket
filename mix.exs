@@ -1,12 +1,12 @@
 defmodule OffBroadwayWebsocket.MixProject do
   use Mix.Project
-  @version "1.2.2"
+  @version "2.0.0"
 
   def project do
     [
       app:             :off_broadway_websocket,
       version:         @version,
-      elixir:          "~> 1.16",
+      elixir:          "~> 1.17",
       start_permanent: Mix.env() == :prod,
       deps:            deps(),
       description:     "An Off-Broadway producer enabling real-time ingestion of WebSocket data.",
@@ -39,9 +39,9 @@ defmodule OffBroadwayWebsocket.MixProject do
 
   defp deps do
     [
-      {:gun,            "~> 2.2"},
+      {:gun,            "~> 2.8"},
       {:gen_stage,      "~> 1.3.0"},
-      {:ssl_verify_fun, "~> 1.1"},
+      {:ssl_verify_fun, "~> 1.1 and >= 1.1.9"},
       {:castore,        "~> 1.0"},
       {:broadway,       "~> 1.3.0"},
       {:ex_doc,         "~> 0.40.0", only: [:dev],  runtime: false},

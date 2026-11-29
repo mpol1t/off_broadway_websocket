@@ -11,12 +11,14 @@ Use it when you need:
 
 ## Installation
 
+OffBroadwayWebSocket 2.x requires Elixir 1.17 and Erlang/OTP 27 or later.
+
 Add the dependency to your `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:off_broadway_websocket, "~> 1.2.1"}
+    {:off_broadway_websocket, "~> 2.0.0"}
   ]
 end
 ```
