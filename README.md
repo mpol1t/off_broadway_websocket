@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/github/license/mpol1t/off_broadway_websocket.svg)](https://github.com/mpol1t/off_broadway_websocket/blob/main/LICENSE)
 [![Documentation](https://img.shields.io/badge/docs-hexdocs-blue.svg)](https://hexdocs.pm/off_broadway_websocket)
 [![Build Status](https://github.com/mpol1t/off_broadway_websocket/actions/workflows/elixir.yml/badge.svg)](https://github.com/mpol1t/off_broadway_websocket/actions)
-[![Elixir Version](https://img.shields.io/badge/elixir-~%3E%201.16-purple.svg)](https://elixir-lang.org/)
+[![Elixir Version](https://img.shields.io/badge/elixir-~%3E%201.17-purple.svg)](https://elixir-lang.org/)
 
 # OffBroadwayWebSocket
 
@@ -31,15 +31,14 @@ HexDocs includes the API reference and focused guides:
 
 ## Installation
 
-The Gun and Cowlib versions in the lockfile require Erlang/OTP 27 or later.
-CI and releases use Elixir 1.19.5 on OTP 28.3.3.
+OffBroadwayWebSocket 2.x requires Elixir 1.17 and Erlang/OTP 27 or later.
 
 Add `off_broadway_websocket` to your list of dependencies in `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:off_broadway_websocket, "~> 1.2.1"}
+    {:off_broadway_websocket, "~> 2.0.0"}
   ]
 end
 ```
