@@ -1,0 +1,99 @@
+name: Daily Hex audit
+
+on:
+  schedule:
+    - cron: "16 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-hex-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      MIX_ENV: prod
+    outputs:
+      findings: ${{ steps.audit.outputs.findings }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: "1.16.3"
+          otp-version: "26.0"
+
+      - name: Install advisory-aware Hex
+        run: mix local.hex 2.6.0 --force
+
+      # Hex needs the current environment's dependencies present. Its audit reads every lock entry.
+      - name: Fetch locked dependencies
+        run: |
+          mix deps.get --only prod --check-locked
+          git diff --exit-code -- mix.lock
+
+      - name: Audit the committed lockfile
+        id: audit
+        run: |
+          test -s mix.lock
+          report="$RUNNER_TEMP/hex-audit.sarif"
+          status=0
+          mix hex.audit --format sarif --output "$report" || status=$?
+          count=$(jq -er '.runs[0].results | arrays | length' "$report")
+          jq -r '.runs[0].results[] | .message.text' "$report"
+          echo "findings=$count" >> "$GITHUB_OUTPUT"
+          test "$count" -eq 0 && exit "$status"
+          exit 1
+
+  notify:
+    needs: audit
+    if: ${{ !cancelled() && needs.audit.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Reconcile the audit issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          RESULT: ${{ needs.audit.result }}
+          FINDINGS: ${{ needs.audit.outputs.findings }}
+        run: |
+          marker="<!-- daily-hex-audit:$BRANCH -->"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          issue=$(gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" |
+            jq -rs --arg marker "$marker" '[.[][] | select(.pull_request == null and ((.body // "") | startswith($marker + "\n")))] | first.number // empty')
+
+          if [[ "$RESULT" == success && "$FINDINGS" == 0 ]]; then
+            if [[ -n "$issue" ]]; then
+              gh issue close "$issue" --comment "The [online Hex audit]($run_url) passed with zero findings."
+            fi
+            exit 0
+          fi
+
+          if [[ "$FINDINGS" =~ ^[1-9][0-9]*$ ]]; then
+            title="Hex dependency audit found advisories or retired packages"
+            detail="The online audit found $FINDINGS findings in the committed lockfile. Review the packages in the audit step and update the affected dependencies."
+          else
+            title="Hex dependency audit could not complete"
+            detail="The run could not establish the status of the committed lockfile. Check the runner, toolchain, and Hex registry access, then rerun the audit."
+          fi
+
+          printf '%s\n\n%s\n\n[View the audit run](%s)\n' "$marker" "$detail" "$run_url" > "$RUNNER_TEMP/issue.md"
+          if [[ -n "$issue" ]]; then
+            gh api --method PATCH "repos/$GH_REPO/issues/$issue" -f title="$title" -F body=@"$RUNNER_TEMP/issue.md" >/dev/null
+          else
+            gh issue create --title "$title" --assignee "$OWNER" --body-file "$RUNNER_TEMP/issue.md"
+          fi
