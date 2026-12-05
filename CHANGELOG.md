@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [2.0.1] - 2026-12-05
+
+### Security
+
+- Select TLS by default for `wss://` and `https://` URLs on every port, preventing plaintext WebSocket upgrade requests on nonstandard ports.
+- Select TCP by default for `ws://` and `http://` URLs. Explicit `gun_opts[:transport]` overrides and caller-supplied TLS options still apply.
+
 ## [2.0.0] - 2026-11-29
 
 ### Security
