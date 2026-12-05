@@ -51,6 +51,12 @@ Use `:headers_fn` when headers need to be refreshed each reconnect.
 
 ## `gun_opts`
 
+When `gun_opts[:transport]` is omitted, the URL scheme selects the transport
+regardless of the port. `wss://` and `https://` use TLS. `ws://` and `http://`
+use TCP. Set `gun_opts[:transport]` explicitly to override the scheme.
+For a scheme-less URL, Gun selects the default transport by port. Gun receives
+any caller-supplied `:tls_opts`, including certificate verification settings.
+
 Use `:gun_opts` to configure:
 
 - transport (`:tcp` or `:tls`)

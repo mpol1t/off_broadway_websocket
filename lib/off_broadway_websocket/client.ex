@@ -11,10 +11,12 @@ defmodule OffBroadwayWebSocket.Client do
   @doc """
   Establishes a WebSocket connection using `:gun`.
 
-  The `gun_opts` map is forwarded directly to `:gun.open/3` so TLS, HTTP and
-  WebSocket options can be configured as required. The call waits up to
-  `await_timeout` milliseconds for `:gun.await_up/2` to succeed before returning
-  an error. Additional upgrade headers may be supplied via `headers`.
+  The `gun_opts` map is passed to `:gun.open/3`. When it omits `:transport`,
+  `wss` and `https` URLs use TLS and `ws` and `http` URLs use TCP on any port.
+
+  The call waits up to `await_timeout` milliseconds for `:gun.await_up/2` to
+  succeed before returning an error. Additional upgrade headers may be supplied
+  via `headers`.
 
   ## Parameters
     - **url**: The base URL for the WebSocket connection (e.g., "wss://example.com").
@@ -36,11 +38,13 @@ defmodule OffBroadwayWebSocket.Client do
         ) ::
         {:ok, %{conn_pid: pid(), stream_ref: reference()}} | {:error, term()}
   def connect(url, path, gun_opts, await_timeout, headers \\ []) do
-    uri  = URI.parse(url)
+    uri = URI.parse(url)
+    transport = default_transport(uri.scheme)
     host = uri.host || url
-    port = uri.port || default_port(uri)
+    port = uri.port || default_port(transport)
+    gun_opts = if transport, do: Map.put_new(gun_opts, :transport, transport), else: gun_opts
 
-    with {:ok, conn_pid}  <- :gun.open(to_charlist(host), port, gun_opts),
+    with {:ok, conn_pid} <- :gun.open(to_charlist(host), port, gun_opts),
          {:ok, _protocol} <- :gun.await_up(conn_pid, await_timeout) do
       {ws_opts, _} = Map.pop(gun_opts, :ws_opts, %{})
       stream_ref = :gun.ws_upgrade(conn_pid, path, headers, ws_opts)
@@ -48,8 +52,12 @@ defmodule OffBroadwayWebSocket.Client do
     end
   end
 
-  defp default_port(%URI{scheme: scheme}) when scheme in ["wss", "https"], do: 443
-  defp default_port(_),                                                    do: 80
+  defp default_transport(scheme) when scheme in ["wss", "https"], do: :tls
+  defp default_transport(scheme) when scheme in ["ws", "http"], do: :tcp
+  defp default_transport(_), do: nil
+
+  defp default_port(:tls), do: 443
+  defp default_port(_), do: 80
 
   @spec connect_once(State.t()) :: {:ok, map()} | {:error, term()}
   def connect_once(state) do
