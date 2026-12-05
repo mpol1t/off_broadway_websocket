@@ -39,9 +39,9 @@ defmodule OffBroadwayWebSocket.Client do
         {:ok, %{conn_pid: pid(), stream_ref: reference()}} | {:error, term()}
   def connect(url, path, gun_opts, await_timeout, headers \\ []) do
     uri = URI.parse(url)
-    transport = default_transport(uri.scheme)
+    {transport, default_port} = connection_defaults(uri.scheme)
     host = uri.host || url
-    port = uri.port || default_port(transport)
+    port = uri.port || default_port
     gun_opts = if transport, do: Map.put_new(gun_opts, :transport, transport), else: gun_opts
 
     with {:ok, conn_pid} <- :gun.open(to_charlist(host), port, gun_opts),
@@ -52,12 +52,9 @@ defmodule OffBroadwayWebSocket.Client do
     end
   end
 
-  defp default_transport(scheme) when scheme in ["wss", "https"], do: :tls
-  defp default_transport(scheme) when scheme in ["ws", "http"], do: :tcp
-  defp default_transport(_), do: nil
-
-  defp default_port(:tls), do: 443
-  defp default_port(_), do: 80
+  defp connection_defaults(scheme) when scheme in ["wss", "https"], do: {:tls, 443}
+  defp connection_defaults(scheme) when scheme in ["ws", "http"], do: {:tcp, 80}
+  defp connection_defaults(_), do: {nil, 80}
 
   @spec connect_once(State.t()) :: {:ok, map()} | {:error, term()}
   def connect_once(state) do
