@@ -97,6 +97,21 @@ defmodule OffBroadwayWebSocket.ClientTest do
       :meck.unload(:gun)
     end
 
+    test "uses TCP for http on port 443" do
+      :meck.new(:gun, [:non_strict, :no_link])
+      on_exit(fn -> :meck.unload(:gun) end)
+
+      :meck.expect(:gun, :open, fn host, port, opts ->
+        assert host == ~c"example.com"
+        assert port == 443
+        assert opts == %{transport: :tcp}
+        {:error, :stop_after_open}
+      end)
+
+      assert {:error, :stop_after_open} =
+               Client.connect("http://example.com:443", "/socket", %{}, 50, [])
+    end
+
     test "falls back to url as host when host is missing" do
       url = "example.com"
       path = "/v1/test-endpoint"
