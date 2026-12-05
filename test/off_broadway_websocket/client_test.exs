@@ -18,7 +18,7 @@ defmodule OffBroadwayWebSocket.ClientTest do
     test "successful connection" do
       url = "wss://example.com"
       path = "/v1/test-endpoint"
-      gun_opts = %{foo: :bar}
+      gun_opts = %{tls_opts: [verify: :verify_peer, cacertfile: ~c"dummy-ca.pem"]}
       await_timeout = 50
       headers = [{"authorization", "token"}]
       expected_port = 443
@@ -28,7 +28,7 @@ defmodule OffBroadwayWebSocket.ClientTest do
       :meck.expect(:gun, :open, fn host_charlist, port, opts ->
         assert host_charlist == ~c"example.com"
         assert port == expected_port
-        assert opts == gun_opts
+        assert opts == Map.put(gun_opts, :transport, :tls)
         {:ok, :dummy_conn_pid}
       end)
 
@@ -87,7 +87,7 @@ defmodule OffBroadwayWebSocket.ClientTest do
       :meck.expect(:gun, :open, fn host_charlist, port, opts ->
         assert host_charlist == ~c"example.com"
         assert port == 443
-        assert opts == gun_opts
+        assert opts == %{transport: :tls}
         {:error, :fail}
       end)
 
@@ -187,7 +187,7 @@ defmodule OffBroadwayWebSocket.ClientTest do
       :meck.expect(:gun, :open, fn host_charlist, port, opts ->
         assert host_charlist == ~c"example.com"
         assert port == 80
-        assert opts == gun_opts
+        assert opts == %{transport: :tcp}
         {:error, :fail}
       end)
 
