@@ -19,9 +19,10 @@ or bootstrap failure:
 - the returned `:delay` is used before the next attempt
 - the updated retry state is stored for the next failure
 
-Once Gun confirms a replacement's upgrade, the retry state resets to
-the initial `:ws_retry_opts`. The producer resets `frame_handler_state` when
-starting the pending upgrade.
+The retry state carries across transport setup, upgrade confirmation, and bootstrap.
+It resets to the initial `:ws_retry_opts` when bootstrap succeeds and the session
+becomes ready. The producer resets `frame_handler_state` when starting the
+pending upgrade.
 
 ## Liveness
 

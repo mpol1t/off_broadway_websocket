@@ -21,9 +21,12 @@ The callback must return one of:
 ## Semantics
 
 - the callback runs after websocket upgrade
-- returned frames are sent in order with `:gun.ws_send/3`
-- the producer is not considered ready until bootstrap succeeds
-- connection-success telemetry is emitted only after bootstrap succeeds
+- the producer validates the complete result before submitting any frames
+- the producer submits valid frames in order with `:gun.ws_send/3`
+- after submitting all frames, the producer becomes ready and emits connection-success telemetry
+- `{:ok, []}` completes bootstrap without submitting frames
+
+Readiness means local submission to Gun. Handle peer acknowledgements in your application protocol.
 
 ## Failure behavior
 

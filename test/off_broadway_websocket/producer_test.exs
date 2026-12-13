@@ -199,12 +199,16 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "runs optional on_upgrade callback and sends outbound frames in order before readiness" do
       conn = self()
+      frames = [
+        {:text, "subscribe-1"},
+        {:binary, "subscribe-2"},
+        {:text, ["subscribe-", [?3]]},
+        {:binary, [0 | <<1, 2>>]}
+      ]
+
       state = %{
         State.new(
-          Keyword.merge(@test_opts,
-            on_upgrade:
-              {UpgradeHook, :frames, [self(), [{:text, "subscribe-1"}, {:binary, "subscribe-2"}]]}
-          )
+          Keyword.merge(@test_opts, on_upgrade: {UpgradeHook, :frames, [self(), frames]})
         )
         | ws_timeout: nil,
           conn_pid: conn,
@@ -234,11 +238,21 @@ defmodule OffBroadwayWebSocket.ProducerTest do
         end)
 
       assert capture =~ "WebSocket upgraded"
-      assert_receive {:on_upgrade_called, [{:text, "subscribe-1"}, {:binary, "subscribe-2"}]}, 200
-      assert_receive {:ws_send, {:text, "subscribe-1"}}, 200
-      assert_receive {:ws_send, {:binary, "subscribe-2"}}, 200
-      assert_receive {:success, %{count: 1}, %{url: "wss://api.test.com/v1/test-endpoint"}}, 200
 
+      events =
+        for _ <- 1..(length(frames) + 2) do
+          assert_receive event when elem(event, 0) in [:on_upgrade_called, :ws_send, :success], 0
+          event
+        end
+
+      assert events ==
+               [{:on_upgrade_called, frames}] ++
+                 Enum.map(frames, &{:ws_send, &1}) ++
+                 [{:success, %{count: 1}, %{url: "wss://api.test.com/v1/test-endpoint"}}]
+
+      refute_received {:on_upgrade_called, _}
+      refute_received {:ws_send, _}
+      refute_received {:success, _, _}
       :meck.unload(:gun)
     end
 
@@ -281,7 +295,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       assert capture =~ "WebSocket upgraded"
       assert_receive {:on_upgrade_called, []}, 200
       assert_receive {:success, %{count: 1}, %{url: "wss://api.test.com/v1/test-endpoint"}}, 200
-      refute_receive {:ws_send, _}, 100
+      refute_receive {:ws_send, _}, 0
+      refute_receive {:success, _, _}, 0
 
       :meck.unload(:gun)
     end
@@ -401,6 +416,52 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
       :meck.unload(:gun)
       :telemetry.detach(:bootstrap_fail_invalid)
+    end
+
+    for {shape, frames} <- [
+          {"an empty map", %{}},
+          {"a map of valid frames", %{text: "subscribe"}},
+          {"an improper frame list", [{:text, "subscribe"} | :invalid_tail]},
+          {"a valid prefix before a control frame", [{:text, "subscribe"}, {:ping, "ping"}]},
+          {"a valid prefix before invalid text iodata", [{:text, "subscribe"}, {:text, [256]}]},
+          {"a valid prefix before invalid binary iodata", [{:text, "subscribe"}, {:binary, <<1::1>>}]}
+        ] do
+      test "rejects #{shape} before submitting any bootstrap frames" do
+        test_pid = self()
+        frames = unquote(Macro.escape(frames))
+        invalid_result = {:ok, frames}
+        handler = make_ref()
+
+        :ok =
+          :telemetry.attach(
+            handler,
+            [:dummy_telemetry, :connection, :failure],
+            fn _event, measurements, metadata, _config ->
+              send(test_pid, {:bootstrap_failure, measurements, metadata})
+            end,
+            nil
+          )
+
+        on_exit(fn -> :telemetry.detach(handler) end)
+
+        :meck.new(:gun, [:non_strict])
+        :meck.expect(:gun, :shutdown, fn ^test_pid -> :ok end)
+        :meck.expect(:gun, :ws_send, fn ^test_pid, :ref, _frame -> :ok end)
+
+        state = %{pending_state() | on_upgrade: {UpgradeHook, :frames, [test_pid, frames]}}
+
+        assert {:noreply, [], %{conn_pid: nil, upgrade_timer: nil, last_msg_dt: nil}} =
+                 Producer.handle_info({:gun_upgrade, test_pid, :ref, ["websocket"], []}, state)
+
+        assert :meck.num_calls(:gun, :ws_send, 3) == 0
+
+        assert_receive {:bootstrap_failure, %{count: 1},
+                        %{reason: {:bootstrap_failure, {:invalid_on_upgrade_result, ^invalid_result}}}},
+                       0
+
+        refute_receive {:success, _, _}, 0
+        :meck.unload(:gun)
+      end
     end
 
     test "on_upgrade exception triggers reconnect/backoff without readiness" do
