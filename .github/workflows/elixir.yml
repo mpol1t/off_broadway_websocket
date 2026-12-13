@@ -31,19 +31,19 @@ jobs:
         uses: actions/cache@v3
         with:
           path: deps
-          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
-          restore-keys: ${{ runner.os }}-mix-
+          key: ${{ runner.os }}-mix-deps-v2-${{ hashFiles('**/mix.lock') }}
 
       - name: Install dependencies
-        run: MIX_ENV=test mix deps.get
+        run: |
+          MIX_ENV=dev mix deps.get --check-locked
+          MIX_ENV=test mix deps.get --check-locked
 
       - name: Cache Dialyzer PLT
         id: plt-cache
         uses: actions/cache@v3
         with:
           path: _build
-          key: ${{ runner.os }}-dialyzer-${{ env.OTP_VERSION }}-${{ env.ELIXIR_VERSION }}-${{ hashFiles('**/mix.lock') }}
-          restore-keys: ${{ runner.os }}-dialyzer-${{ env.OTP_VERSION }}-${{ env.ELIXIR_VERSION }}-
+          key: ${{ runner.os }}-dialyzer-v2-${{ env.OTP_VERSION }}-${{ env.ELIXIR_VERSION }}-${{ hashFiles('**/mix.lock') }}
 
       - name: Build PLT
         run: mix dialyzer --plt
