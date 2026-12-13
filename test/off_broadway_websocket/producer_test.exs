@@ -163,19 +163,18 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
       capture =
         capture_log(fn ->
-          {:noreply, [], new_state} =
-            Producer.handle_info(
-              {:gun_upgrade, conn, :ref, ["websocket"], []},
-              state
-            )
+          assert {:noreply, [], new_state} =
+                   Producer.handle_info({:gun_upgrade, conn, :ref, ["websocket"], []}, state)
 
           assert new_state.conn_pid == conn
           assert new_state.stream_ref == :ref
+          idle_timer = new_state.idle_timer
+          assert is_reference(idle_timer)
+          assert_receive {:timeout, ^idle_timer, :check_timeout}, 200
         end)
 
       assert capture =~ "scheduled timeout"
       assert_receive {:success, %{count: 1}, %{url: "wss://api.test.com/v1/test-endpoint"}}, 500
-      assert_receive :check_timeout, 200
     end
 
     test "does not schedule timeout when ws_timeout nil" do
@@ -184,19 +183,18 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
       capture =
         capture_log(fn ->
-          {:noreply, [], new_state} =
-            Producer.handle_info(
-              {:gun_upgrade, conn, :ref, ["websocket"], []},
-              state
-            )
+          assert {:noreply, [], new_state} =
+                   Producer.handle_info({:gun_upgrade, conn, :ref, ["websocket"], []}, state)
 
           assert new_state.conn_pid == conn
           assert new_state.stream_ref == :ref
+          assert new_state.idle_timer == nil
         end)
 
       assert capture =~ "WebSocket upgraded"
       assert_receive {:success, %{count: 1}, %{url: "wss://api.test.com/v1/test-endpoint"}}, 500
-      refute_receive :check_timeout
+      refute_receive {:timeout, _, :check_timeout}
+      refute_received :check_timeout
     end
 
     test "runs optional on_upgrade callback and sends outbound frames in order before readiness" do
@@ -693,40 +691,66 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
   describe "handle_info for ws frames" do
     test ":pong updates last_msg_dt" do
-      {:noreply, [], state} =
-        Producer.handle_info({:gun_ws, nil, nil, :pong}, State.new(@test_opts))
+      state = ready_state()
 
-      assert state.last_msg_dt != nil
+      assert {:noreply, [], new_state} =
+               Producer.handle_info({:gun_ws, self(), state.stream_ref, :pong}, state)
+
+      assert new_state.last_msg_dt != nil
     end
 
     test ":ping no change" do
-      state = State.new(@test_opts)
-      {:noreply, [], new_state} = Producer.handle_info({:gun_ws, nil, nil, :ping}, state)
-      assert new_state == state
+      state = ready_state()
+
+      assert {:noreply, [], ^state} =
+               Producer.handle_info({:gun_ws, self(), state.stream_ref, :ping}, state)
+    end
+
+    test "requires both frame identifiers to match a ready session" do
+      state = %{ready_state() | total_demand: 1}
+      pid = state.conn_pid
+      ref = state.stream_ref
+
+      for {other_pid, other_ref} <- [{pid, make_ref()}, {spawn(fn -> :ok end), ref}],
+          frame <- [{:text, "late"}, :pong, :close] do
+        assert {:noreply, [], ^state} =
+                 Producer.handle_info({:gun_ws, other_pid, other_ref, frame}, state)
+      end
+
+      pending = %{state | upgrade_timer: make_ref()}
+      disconnected = %{state | conn_pid: nil, stream_ref: nil}
+      frame = {:gun_ws, pid, ref, {:text, "late"}}
+
+      assert {:noreply, [], ^pending} = Producer.handle_info(frame, pending)
+      assert {:noreply, [], ^disconnected} = Producer.handle_info(frame, disconnected)
+
+      assert {:noreply, [], ^disconnected} =
+               Producer.handle_info({:gun_ws, nil, nil, {:text, "late"}}, disconnected)
     end
 
     test "text enqueues when no demand" do
       msg = "hi"
+      state = ready_state()
 
-      {:noreply, [], state} =
-        Producer.handle_info({:gun_ws, nil, nil, {:text, msg}}, State.new(@test_opts))
+      assert {:noreply, [], new_state} =
+               Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, msg}}, state)
 
-      assert state.queue_size == 1
+      assert new_state.queue_size == 1
     end
 
     test "text dispatches when demand" do
       msg = "hi"
-      state = %{State.new(@test_opts) | total_demand: 1}
+      state = %{ready_state() | total_demand: 1}
 
       {:noreply, [^msg], new_state} =
-        Producer.handle_info({:gun_ws, nil, nil, {:text, msg}}, state)
+        Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, msg}}, state)
 
       assert new_state.queue_size == 0
     end
 
     test "frame_handler emit path can emit many payloads and update handler state" do
       state = %{
-        State.new(
+        ready_state(
           Keyword.merge(@test_opts,
             frame_handler: {FrameHandler, :emit, [self()]},
             frame_handler_state: %{seen: []}
@@ -736,7 +760,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       }
 
       {:noreply, ["hi", "hi-extra"], new_state} =
-        Producer.handle_info({:gun_ws, nil, nil, {:text, "hi"}}, state)
+        Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, "hi"}}, state)
 
       assert_receive {:frame_handler_called, :emit, "hi", %{seen: []}}, 200
       assert new_state.queue_size == 0
@@ -746,7 +770,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "frame_handler skip path emits nothing and still refreshes liveness" do
       state = %{
-        State.new(
+        ready_state(
           Keyword.merge(@test_opts,
             frame_handler: {FrameHandler, :skip, [self()]},
             frame_handler_state: %{seen: []}
@@ -756,7 +780,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       }
 
       assert {:noreply, [], new_state} =
-               Producer.handle_info({:gun_ws, nil, nil, {:text, "hb"}}, state)
+               Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, "hb"}}, state)
 
       assert_receive {:frame_handler_called, :skip, "hb", %{seen: []}}, 200
       assert new_state.queue_size == 0
@@ -776,14 +800,13 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       )
 
       state = %{
-        State.new(
+        ready_state(
           Keyword.merge(@test_opts,
             frame_handler: {FrameHandler, :fail, [self()]},
             frame_handler_state: %{seen: [], baseline: true}
           )
         )
-        | conn_pid: conn,
-          stream_ref: :ref,
+        | total_demand: 2,
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
       }
 
@@ -797,10 +820,11 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       capture =
         capture_log(fn ->
           {:noreply, [], new_state} =
-            Producer.handle_info({:gun_ws, conn, :ref, {:text, "bad"}}, state)
+            Producer.handle_info({:gun_ws, conn, state.stream_ref, {:text, "bad"}}, state)
 
           assert new_state.conn_pid == nil
           assert new_state.stream_ref == nil
+          assert new_state.total_demand == 2
           assert new_state.frame_handler_state == %{seen: [], baseline: true}
         end)
 
@@ -822,7 +846,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       end)
 
       state = %{
-        State.new(
+        ready_state(
           Keyword.merge(@test_opts,
             frame_handler: {FrameHandler, :emit, [self()]},
             frame_handler_state: %{seen: [], baseline: true}
@@ -833,11 +857,12 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       }
 
       {:noreply, ["hi", "hi-extra"], after_emit_state} =
-        Producer.handle_info({:gun_ws, nil, nil, {:text, "hi"}}, state)
+        Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, "hi"}}, state)
 
       assert after_emit_state.frame_handler_state == %{seen: ["hi"], baseline: true}
 
-      assert {:noreply, [], reconnected_state} = Producer.handle_info(:connect, after_emit_state)
+      retired_state = %{after_emit_state | conn_pid: nil, stream_ref: nil}
+      assert {:noreply, [], reconnected_state} = Producer.handle_info(:connect, retired_state)
       assert reconnected_state.conn_pid == :reconnected
       assert reconnected_state.stream_ref == :new_ref
       assert reconnected_state.frame_handler_state == %{seen: [], baseline: true}
@@ -903,10 +928,22 @@ defmodule OffBroadwayWebSocket.ProducerTest do
     end
   end
 
-  describe "handle_info(:check_timeout)" do
+  describe "handle_info for idle timers" do
     test "timeout triggers reconnect" do
       conn = self()
-      state = %{State.new(@test_opts) | conn_pid: conn, pid: conn, ws_timeout: 1}
+      timer = :erlang.start_timer(0, self(), :check_timeout)
+      expiry = {:timeout, timer, :check_timeout}
+
+      state = %{
+        ready_state()
+        | idle_timer: timer,
+          last_msg_dt: DateTime.add(DateTime.utc_now(), -10, :second),
+          pid: conn,
+          ws_timeout: 100,
+          ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
+      }
+
+      assert_receive ^expiry, 200
 
       pid = self()
 
@@ -926,29 +963,53 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
       capture =
         capture_log(fn ->
-          {:noreply, [], new_state} = Producer.handle_info(:check_timeout, state)
+          {:noreply, [], new_state} = Producer.handle_info(expiry, state)
           assert new_state.conn_pid == nil
+          assert new_state.idle_timer == nil
+          assert {:noreply, [], ^new_state} = Producer.handle_info(expiry, new_state)
         end)
 
       assert capture =~ "timeout"
       assert_receive :down, 500
       assert_receive {:to, %{count: 1}, %{}}, 500
+      assert_receive :connect, 200
+      refute_receive :connect, 20
 
       :meck.unload(:gun)
       :telemetry.detach(:to)
     end
 
     test "recent last_msg_dt reschedules" do
+      timer = make_ref()
+      expiry = {:timeout, timer, :check_timeout}
+
       state = %{
-        State.new(@test_opts)
+        ready_state()
         | last_msg_dt: DateTime.utc_now(),
-          conn_pid: self(),
+          idle_timer: timer,
           ws_timeout: 100,
           pid: self()
       }
 
-      assert {:noreply, [], ^state} = Producer.handle_info(:check_timeout, state)
-      assert_receive :check_timeout, 200
+      assert {:noreply, [], rescheduled} = Producer.handle_info(expiry, state)
+      next_timer = rescheduled.idle_timer
+      assert is_reference(next_timer)
+      assert next_timer != timer
+      assert rescheduled == %{state | idle_timer: next_timer}
+      assert {:noreply, [], ^rescheduled} = Producer.handle_info(expiry, rescheduled)
+      assert_receive {:timeout, ^next_timer, :check_timeout}, 200
+    end
+
+    test "obsolete callbacks leave disconnected, pending and ready state unchanged" do
+      idle_timer = make_ref()
+      ready = %{ready_state() | idle_timer: idle_timer}
+      pending = %{ready | idle_timer: nil, upgrade_timer: make_ref()}
+      disconnected = State.new(@test_opts)
+
+      for state <- [disconnected, pending, ready],
+          expiry <- [:check_timeout, {:timeout, make_ref(), :check_timeout}] do
+        assert {:noreply, [], ^state} = Producer.handle_info(expiry, state)
+      end
     end
   end
 
@@ -1038,31 +1099,36 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
   describe "handle_info for ws frames (new clauses)" do
     test ":pong with payload updates last_msg_dt" do
-      {:noreply, [], state} =
-        Producer.handle_info({:gun_ws, nil, nil, {:pong, "x"}}, State.new(@test_opts))
+      state = ready_state()
 
-      assert state.last_msg_dt != nil
+      assert {:noreply, [], new_state} =
+               Producer.handle_info({:gun_ws, self(), state.stream_ref, {:pong, "x"}}, state)
+
+      assert new_state.last_msg_dt != nil
     end
 
     test ":ping with payload leaves state unchanged" do
-      state = State.new(@test_opts)
-      {:noreply, [], new_state} = Producer.handle_info({:gun_ws, nil, nil, {:ping, "x"}}, state)
-      assert new_state == state
+      state = ready_state()
+
+      assert {:noreply, [], ^state} =
+               Producer.handle_info({:gun_ws, self(), state.stream_ref, {:ping, "x"}}, state)
     end
 
     test "binary enqueues/dispatches explicitly" do
       bin = <<0, 1, 2>>
 
+      state = ready_state()
+
       # no demand → buffers
       {:noreply, [], st1} =
-        Producer.handle_info({:gun_ws, nil, nil, {:binary, bin}}, State.new(@test_opts))
+        Producer.handle_info({:gun_ws, self(), state.stream_ref, {:binary, bin}}, state)
 
       assert st1.queue_size == 1
 
       # demand → dispatch
-      st2 = %{State.new(@test_opts) | total_demand: 1}
+      st2 = %{ready_state() | total_demand: 1}
       {:noreply, [^bin], st3} =
-        Producer.handle_info({:gun_ws, nil, nil, {:binary, bin}}, st2)
+        Producer.handle_info({:gun_ws, self(), st2.stream_ref, {:binary, bin}}, st2)
 
       assert st3.queue_size == 0
     end
@@ -1085,12 +1151,12 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test ":close without payload clears conn and reconnects" do
       conn = self()
-      state = %{State.new(@test_opts) | conn_pid: conn, stream_ref: :ref, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
+      state = %{ready_state() | ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
 
       capture =
         capture_log(fn ->
           {:noreply, [], new_state} =
-            Producer.handle_info({:gun_ws, conn, :ref, :close}, state)
+            Producer.handle_info({:gun_ws, conn, state.stream_ref, :close}, state)
 
           assert new_state.conn_pid == nil
           assert new_state.stream_ref == nil
@@ -1103,12 +1169,12 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "{:close, payload} clears conn and reconnects" do
       conn = self()
-      state = %{State.new(@test_opts) | conn_pid: conn, stream_ref: :ref, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
+      state = %{ready_state() | ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
 
       capture =
         capture_log(fn ->
           {:noreply, [], new_state} =
-            Producer.handle_info({:gun_ws, conn, :ref, {:close, "bye"}}, state)
+            Producer.handle_info({:gun_ws, conn, state.stream_ref, {:close, "bye"}}, state)
 
           assert new_state.conn_pid == nil
           assert new_state.stream_ref == nil
@@ -1121,12 +1187,12 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "{:close, code, reason} clears conn and reconnects" do
       conn = self()
-      state = %{State.new(@test_opts) | conn_pid: conn, stream_ref: :ref, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
+      state = %{ready_state() | ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
 
       capture =
         capture_log(fn ->
           {:noreply, [], new_state} =
-            Producer.handle_info({:gun_ws, conn, :ref, {:close, 4003, "connection unused"}}, state)
+            Producer.handle_info({:gun_ws, conn, state.stream_ref, {:close, 4003, "connection unused"}}, state)
 
           assert new_state.conn_pid == nil
           assert new_state.stream_ref == nil
@@ -1159,7 +1225,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       capture =
         capture_log(fn ->
           {:noreply, [], ^state} =
-            Producer.handle_info({:gun_error, self(), :ref, :econnreset}, state)
+            Producer.handle_info({:gun_error, self(), state.stream_ref, :econnreset}, state)
         end)
 
       assert capture =~ "gun connection error: :econnreset"
@@ -1219,10 +1285,10 @@ defmodule OffBroadwayWebSocket.ProducerTest do
   end
 
   defp pending_state do
-    %{ready_state() | pid: self(), upgrade_timer: make_ref()}
+    %{State.new(@test_opts) | conn_pid: self(), stream_ref: :ref, pid: self(), upgrade_timer: make_ref()}
   end
 
-  defp ready_state do
-    %{State.new(@test_opts) | conn_pid: self(), stream_ref: :ref}
+  defp ready_state(opts \\ @test_opts) do
+    %{State.new(opts) | conn_pid: self(), stream_ref: make_ref()}
   end
 end
