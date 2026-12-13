@@ -57,6 +57,13 @@ use TCP. Set `gun_opts[:transport]` explicitly to override the scheme.
 For a scheme-less URL, Gun selects the default transport by port. Gun receives
 any caller-supplied `:tls_opts`, including certificate verification settings.
 
+The built-in producer adapter sets Gun's transport retries to `retry: 0`.
+Configure reconnects with the producer's `:ws_retry_opts` and `:ws_retry_fun`.
+Producer startup accepts an omitted `gun_opts[:retry]` or an explicit zero
+and rejects any other value or a supplied `gun_opts[:retry_fun]`.
+Standalone `OffBroadwayWebSocket.Client.connect/5` forwards caller-supplied Gun
+retry options.
+
 Use `:gun_opts` to configure:
 
 - transport (`:tcp` or `:tls`)

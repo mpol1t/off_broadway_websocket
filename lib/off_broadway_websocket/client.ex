@@ -38,17 +38,70 @@ defmodule OffBroadwayWebSocket.Client do
         ) ::
         {:ok, %{conn_pid: pid(), stream_ref: reference()}} | {:error, term()}
   def connect(url, path, gun_opts, await_timeout, headers \\ []) do
+    connect(url, path, gun_opts, await_timeout, headers, :standalone)
+  end
+
+  defp connect(url, path, gun_opts, await_timeout, headers, caller) do
     uri = URI.parse(url)
     {transport, default_port} = connection_defaults(uri.scheme)
     host = uri.host || url
     port = uri.port || default_port
     gun_opts = if transport, do: Map.put_new(gun_opts, :transport, transport), else: gun_opts
 
-    with {:ok, conn_pid} <- :gun.open(to_charlist(host), port, gun_opts),
-         {:ok, _protocol} <- :gun.await_up(conn_pid, await_timeout) do
-      {ws_opts, _} = Map.pop(gun_opts, :ws_opts, %{})
-      stream_ref = :gun.ws_upgrade(conn_pid, path, headers, ws_opts)
-      {:ok, %{conn_pid: conn_pid, stream_ref: stream_ref}}
+    with {:ok, conn_pid} <- open(to_charlist(host), port, gun_opts, caller) do
+      finish_setup(conn_pid, path, headers, Map.get(gun_opts, :ws_opts, %{}), await_timeout)
+    end
+  end
+
+  defp open(host, port, %{supervise: false} = opts, :producer) do
+    # Gun monitors its owner independently of the link created by start_link.
+    # Detach only that link so the producer can monitor Gun like a supervised attempt.
+    trap_exit = Process.flag(:trap_exit, true)
+
+    try do
+      with {:ok, pid} = opened <- :gun.open(host, port, opts) do
+        Process.unlink(pid)
+
+        receive do
+          {:EXIT, ^pid, _reason} -> :ok
+        after
+          0 -> :ok
+        end
+
+        opened
+      end
+    after
+      Process.flag(:trap_exit, trap_exit)
+    end
+  end
+
+  defp open(host, port, opts, _caller), do: :gun.open(host, port, opts)
+
+  defp finish_setup(conn_pid, path, headers, ws_opts, await_timeout) do
+    case :gun.await_up(conn_pid, await_timeout) do
+      {:ok, _protocol} ->
+        stream_ref = :gun.ws_upgrade(conn_pid, path, headers, ws_opts)
+        {:ok, %{conn_pid: conn_pid, stream_ref: stream_ref}}
+
+      {:error, _reason} = error ->
+        abort_setup(conn_pid)
+        error
+    end
+  catch
+    kind, reason ->
+      abort_setup(conn_pid)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp abort_setup(conn_pid) do
+    # Gun can be blocked in TLS setup and unable to handle a shutdown cast.
+    # Unlink first because supervise: false starts Gun linked to this caller.
+    monitor = Process.monitor(conn_pid)
+    Process.unlink(conn_pid)
+    Process.exit(conn_pid, :kill)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^conn_pid, _reason} -> :ok
     end
   end
 
@@ -67,7 +120,12 @@ defmodule OffBroadwayWebSocket.Client do
     client = adapter()
 
     with {:ok, headers} <- resolve_headers(state) do
-      client.connect(state.url, state.path, state.gun_opts, state.await_timeout, headers)
+      if client == __MODULE__ do
+        gun_opts = Map.put(state.gun_opts, :retry, 0)
+        connect(state.url, state.path, gun_opts, state.await_timeout, headers, :producer)
+      else
+        client.connect(state.url, state.path, state.gun_opts, state.await_timeout, headers)
+      end
     end
   end
 

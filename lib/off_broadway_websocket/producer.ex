@@ -40,12 +40,23 @@ defmodule OffBroadwayWebSocket.Producer do
         "A positive integer sets a finite WebSocket receive window."}}
   end
 
+  defp init_producer(Client, %State{gun_opts: %{retry: retry}}) when retry !== 0 do
+    {:stop, {:invalid_gun_options, "Set gun_opts[:retry] to 0 or omit it. The producer manages retries."}}
+  end
+
+  defp init_producer(Client, %State{gun_opts: %{retry_fun: _retry_fun}}) do
+    {:stop, {:invalid_gun_options, "Omit gun_opts[:retry_fun]. Configure ws_retry_fun on the producer."}}
+  end
+
   defp init_producer(_adapter, state) do
     send(self(), :connect)
     {:producer, %{state | pid: self()}}
   end
 
   @impl true
+  def handle_info(:connect, %State{conn_pid: pid} = state) when not is_nil(pid),
+    do: {:noreply, [], state}
+
   def handle_info(:connect, state) do
     case do_connect(state) do
       {:ok, new_state} ->
@@ -66,11 +77,14 @@ defmodule OffBroadwayWebSocket.Producer do
   def handle_info({:gun_up, _pid, :http}, state), do: {:noreply, [], state}
 
   @impl true
-  def handle_info({:gun_upgrade, conn_pid, stream_ref, ["websocket"], _headers}, state) do
+  def handle_info(
+        {:gun_upgrade, conn_pid, stream_ref, ["websocket"], _headers},
+        %State{conn_pid: conn_pid, stream_ref: stream_ref} = state
+      )
+      when is_pid(conn_pid) do
     Logger.debug(fn -> "[#{@me}] WebSocket upgraded" end)
-    bootstrap_state = %State{state | conn_pid: conn_pid, stream_ref: stream_ref}
 
-    case run_on_upgrade(bootstrap_state) do
+    case run_on_upgrade(state) do
       {:ok, ready_state} ->
         ready_state
         |> mark_connection_ready()
@@ -81,9 +95,15 @@ defmodule OffBroadwayWebSocket.Producer do
     end
   end
 
+  def handle_info({:gun_upgrade, _pid, _ref, _protocols, _headers}, state),
+    do: {:noreply, [], state}
+
   @impl true
-  def handle_info({:gun_response, _conn_pid, _stream_ref, :nofin, status, headers}, state)
-      when status >= 400 do
+  def handle_info(
+        {:gun_response, conn_pid, stream_ref, fin, status, headers},
+        %State{conn_pid: conn_pid, stream_ref: stream_ref} = state
+      )
+      when is_pid(conn_pid) and fin in [:fin, :nofin] and status >= 400 do
     Logger.error(
       "[#{@me}] WebSocket handshake failed with status #{status}, headers: #{inspect(headers)}"
     )
@@ -91,23 +111,16 @@ defmodule OffBroadwayWebSocket.Producer do
     {:stop, {:handshake_failure, {status, headers}}, state}
   end
 
-  @impl true
-  def handle_info({:gun_response, _conn_pid, _stream_ref, :fin, status, headers}, state)
-      when status >= 400 do
-    Logger.error(
-      "[#{@me}] WebSocket handshake failed with status #{status}, headers: #{inspect(headers)}"
-    )
-
-    {:stop, {:handshake_failure, {status, headers}}, state}
-  end
+  def handle_info({:gun_response, _pid, _ref, _fin, _status, _headers}, state),
+    do: {:noreply, [], state}
 
   @impl true
-  def handle_info({:gun_ws, pid, _ref, msg}, state) do
+  def handle_info({:gun_ws, pid, ref, msg}, state) do
     case Handlers.normalize(msg) do
       {:data, payload}  -> handle_data_frame(pid, payload, state)
       :pong             -> State.update_last_msg_dt(state) |> cont(:pong)
       :ping             -> cont(state, :ping)
-      {:close, payload} -> halt(pid, state, payload)
+      {:close, payload} -> halt(pid, ref, state, payload)
     end
   end
 
@@ -121,17 +134,28 @@ defmodule OffBroadwayWebSocket.Producer do
   def handle_info({:gun_down,  pid, _, reason, _, _}, state), do: handle_gun_down(pid, reason, state)
 
   @impl true
+  def handle_info(
+        {:DOWN, monitor, :process, pid, reason},
+        %State{conn_monitor: monitor, conn_pid: pid} = state
+      )
+      when is_reference(monitor) do
+    connection_lost(reason, state)
+  end
+
+  def handle_info({:DOWN, _monitor, :process, _pid, _reason}, state), do: {:noreply, [], state}
+
+  # A callback's linked child may have exited while Gun was being opened.
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, [], state}
+  def handle_info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
+
+  def handle_info(:check_timeout, %State{conn_pid: nil} = state), do: {:noreply, [], state}
+
   def handle_info(:check_timeout, state) do
     if stale_connection?(state.last_msg_dt, state.ws_timeout) do
       Logger.error("[#{@me}] timeout, closing")
 
       Telemetry.timeout(state)
-      
-      if state.conn_pid, do: :gun.shutdown(state.conn_pid)
-
-      Process.send_after(self(), :connect, state.ws_retry_opts.delay)
-
-      {:noreply, [], %State{state | conn_pid: nil, stream_ref: nil}}
+      retire_and_reconnect(state)
     else
       Process.send_after(self(), :check_timeout, state.ws_timeout)
       {:noreply, [], state}
@@ -162,6 +186,7 @@ defmodule OffBroadwayWebSocket.Producer do
           |> State.reset_frame_handler_state()
           |> Map.merge(%{ws_retry_opts: state.ws_init_retry_opts})
           |> Map.merge(conn_state)
+          |> monitor_attempt()
         {:ok, new_state}
 
       {:error, reason} ->
@@ -173,6 +198,11 @@ defmodule OffBroadwayWebSocket.Producer do
         {:retry, updated_ws_retry_opts.delay, %{state | ws_retry_opts: updated_ws_retry_opts}}
     end
   end
+
+  defp monitor_attempt(%State{conn_pid: pid} = state) when is_pid(pid),
+    do: %{state | conn_monitor: Process.monitor(pid)}
+
+  defp monitor_attempt(state), do: state
 
   @spec dispatch_events(State.t()) :: {:noreply, list(any()), State.t()}
   defp dispatch_events(%State{total_demand: d, queue_size: q} = state) when d > 0 and q > 0 do
@@ -277,11 +307,7 @@ defmodule OffBroadwayWebSocket.Producer do
 
     updated_ws_retry_opts = state.ws_retry_fun.(state.ws_retry_opts)
 
-    if state.conn_pid, do: :gun.shutdown(state.conn_pid)
-
-    Process.send_after(self(), :connect, updated_ws_retry_opts.delay)
-
-    {:noreply, [], %{state | conn_pid: nil, stream_ref: nil, ws_retry_opts: updated_ws_retry_opts}}
+    retire_and_reconnect(%{state | ws_retry_opts: updated_ws_retry_opts})
   end
 
   defp frame_handler_failed(reason, %State{} = state) do
@@ -290,23 +316,15 @@ defmodule OffBroadwayWebSocket.Producer do
 
     updated_ws_retry_opts = state.ws_retry_fun.(state.ws_retry_opts)
 
-    if state.conn_pid, do: :gun.shutdown(state.conn_pid)
-
-    Process.send_after(self(), :connect, updated_ws_retry_opts.delay)
-
-    failed_state =
-      state
-      |> State.reset_frame_handler_state()
-      |> Map.put(:conn_pid, nil)
-      |> Map.put(:stream_ref, nil)
-      |> Map.put(:ws_retry_opts, updated_ws_retry_opts)
-
-    {:noreply, [], failed_state}
+    state
+    |> State.reset_frame_handler_state()
+    |> Map.put(:ws_retry_opts, updated_ws_retry_opts)
+    |> retire_and_reconnect()
   end
 
   @impl true
-  def terminate(_reason, %State{conn_pid: pid} = state) do
-    if pid, do: :gun.shutdown(pid)
+  def terminate(_reason, %State{} = state) do
+    retire_attempt(state)
     Logger.debug(fn -> "[#{@me}] shutting down" end)
 
     Telemetry.status(state, 0)
@@ -319,7 +337,7 @@ defmodule OffBroadwayWebSocket.Producer do
     {:noreply, [], state}
   end
 
-  defp halt(pid, state, data) do
+  defp halt(pid, ref, %State{conn_pid: pid, stream_ref: ref} = state, data) when is_pid(pid) do
     suffix =
       case data do
         nil            -> ""
@@ -330,29 +348,40 @@ defmodule OffBroadwayWebSocket.Producer do
     Logger.error("[#{@me}] websocket closed" <> suffix)
     Telemetry.disconnected(state, {:ws_close, data})
 
-    :gun.shutdown(pid)
-    Process.send_after(self(), :connect, state.ws_retry_opts.delay)
-
-    {:noreply, [], %{state | conn_pid: nil, stream_ref: nil}}
+    retire_and_reconnect(state)
   end
 
-  defp handle_gun_down(conn_pid, reason, %State{ws_retry_opts: opts} = state) do
-    case state.conn_pid do
-      ^conn_pid ->
-        Logger.error("[#{@me}] connection lost: #{inspect(reason)}")
+  defp halt(_pid, _ref, state, _data), do: {:noreply, [], state}
 
-        Telemetry.disconnected(state, reason)
+  defp handle_gun_down(pid, reason, %State{conn_pid: pid} = state) when is_pid(pid),
+    do: connection_lost(reason, state)
 
-        Process.send_after(self(), :connect, opts.delay)
-        {:noreply, [], %{state | conn_pid: nil, stream_ref: nil}}
+  defp handle_gun_down(pid, reason, state) do
+    Logger.debug(fn ->
+      "[#{@me}] ignoring late gun_down for stale conn #{inspect(pid)} (reason=#{inspect(reason)})"
+    end)
 
-      _other ->
-        Logger.debug(fn ->
-          "[#{@me}] ignoring late gun_down for stale conn #{inspect(conn_pid)} (reason=#{inspect(reason)})"
-        end)
+    {:noreply, [], state}
+  end
 
-        {:noreply, [], state}
-    end
+  defp connection_lost(reason, state) do
+    Logger.error("[#{@me}] connection lost: #{inspect(reason)}")
+    Telemetry.disconnected(state, reason)
+    retire_and_reconnect(state)
+  end
+
+  defp retire_and_reconnect(%State{conn_pid: nil} = state), do: {:noreply, [], state}
+
+  defp retire_and_reconnect(state) do
+    retired_state = retire_attempt(state)
+    Process.send_after(self(), :connect, state.ws_retry_opts.delay)
+    {:noreply, [], retired_state}
+  end
+
+  defp retire_attempt(state) do
+    if state.conn_monitor, do: Process.demonitor(state.conn_monitor, [:flush])
+    if is_pid(state.conn_pid), do: :gun.shutdown(state.conn_pid)
+    %{state | conn_pid: nil, conn_monitor: nil, stream_ref: nil}
   end
 
   defp handle_gun_error(reason, state) do
