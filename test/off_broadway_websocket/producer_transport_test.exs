@@ -15,16 +15,17 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
   defmodule Consumer do
     use GenStage
 
-    def start_link({producer, test_pid}) do
-      GenStage.start_link(__MODULE__, {producer, test_pid})
+    def start_link({producer, test_pid, demand}) do
+      GenStage.start_link(__MODULE__, {producer, test_pid, demand})
     end
 
     @impl true
-    def init({producer, test_pid}), do: {:consumer, test_pid, subscribe_to: [producer]}
+    def init({producer, test_pid, demand}),
+      do: {:consumer, {test_pid, demand}, subscribe_to: [producer]}
 
     @impl true
-    def handle_subscribe(:producer, _opts, subscription, test_pid) do
-      GenStage.ask(subscription, 2)
+    def handle_subscribe(:producer, _opts, subscription, {test_pid, demand}) do
+      GenStage.ask(subscription, demand)
       {:manual, test_pid}
     end
 
@@ -302,7 +303,7 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
       send(producer, {:gun_upgrade, gun, stream, ["websocket"], []})
       send(producer, {:gun_ws, gun, stream, :pong})
       send(producer, {:gun_data, gun, stream, :fin, "late body"})
-      send(producer, :check_timeout)
+      send(producer, {:timeout, make_ref(), :check_timeout})
       assert %{conn_pid: ^replacement, last_msg_dt: nil, queue_size: 0} = producer_state(producer)
       refute_receive :upgraded, 0
 
@@ -442,7 +443,7 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     assert_receive {:opening_gun, ^tag, gun}, @timeout
     send(child, {:fail, tag})
     deadline = System.monotonic_time(:millisecond) + @timeout
-    assert queued_callback_exit?(producer, child, deadline)
+    assert queued_message?(producer, {:EXIT, child, :callback_child_failure}, deadline)
     send(gun, {:finish_open, tag})
 
     assert_receive {:DOWN, ^monitor, :process, ^producer, :callback_child_failure}, @timeout
@@ -489,6 +490,117 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     assert {:error, :timeout} = :gen_tcp.recv(replacement_socket, 0, 0)
   end
 
+  test "a fatal frame retires its session before Gun's next queued frame is handled" do
+    {listener, url} = listen()
+
+    producer =
+      start_supervised!({Producer,
+       [
+         url: url,
+         path: "/socket",
+         ws_retry_opts: %{delay: 40, retries_left: 2, max_retries: 2},
+         on_upgrade: {__MODULE__, :notify_upgrade, [self()]},
+         frame_handler: {__MODULE__, :handle_frame, [self()]},
+         frame_handler_state: :initial
+       ]})
+
+    {socket, headers} = accept_upgrade(listener)
+    upgrade(socket, headers)
+    assert_receive :upgraded, @timeout
+    %{conn_pid: gun, stream_ref: stream, upgrade_timer: nil} = producer_state(producer)
+
+    assert :ok = :gen_tcp.send(socket, <<0x81, 3, "one", 0x81, 3, "two">>)
+    assert_receive {:frame_handled, "one", :initial}, @timeout
+    assert_receive {:frame_handled, "two", :seen}, @timeout
+
+    assert :ok = :gen_tcp.send(socket, <<0x81, 5, "fatal", 0x81, 4, "late">>)
+    assert_receive {:frame_handled, "fatal", :seen}, @timeout
+    deadline = System.monotonic_time(:millisecond) + @timeout
+    assert queued_message?(producer, {:gun_ws, gun, stream, {:text, "late"}}, deadline)
+    send(producer, :fail_frame)
+
+    assert %{queue_size: 2, message_queue: queue} = producer_state(producer)
+    assert :queue.to_list(queue) == ["one", "two"]
+    refute_receive {:frame_handled, "late", _}, 0
+
+    {replacement_socket, replacement_headers} = accept_upgrade(listener)
+    upgrade(replacement_socket, replacement_headers)
+    assert_receive :upgraded, @timeout
+    assert %{conn_pid: replacement, upgrade_timer: nil} = producer_state(producer)
+    assert replacement != gun
+
+    start_supervised!({Consumer, {producer, self(), 3}})
+    assert_receive {:events, ["one", "two"]}, @timeout
+    assert %{total_demand: 1} = producer_state(producer)
+
+    assert :ok = :gen_tcp.send(replacement_socket, <<0x81, 4, "next">>)
+    assert_receive {:frame_handled, "next", :initial}, @timeout
+    assert_receive {:events, ["next"]}, @timeout
+    assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+  end
+
+  test "closing a ready retry-zero session invalidates even an already queued idle check" do
+    {listener, url} = listen()
+    idle_timeout = 1_500
+    retry_delay = 40
+
+    producer =
+      start_supervised!({Producer,
+       [
+         url: url,
+         path: "/socket",
+         gun_opts: %{retry: 0},
+         ws_timeout: idle_timeout,
+         ws_retry_opts: %{delay: retry_delay, retries_left: 2, max_retries: 2},
+         on_upgrade: {__MODULE__, :notify_upgrade, [self()]}
+       ]})
+
+    {socket, headers} = accept_upgrade(listener)
+    upgrade(socket, headers)
+    assert_receive :upgraded, @timeout
+    %{conn_pid: gun, stream_ref: stream, idle_timer: timer} = producer_state(producer)
+    monitor = Process.monitor(gun)
+
+    :ok = :sys.suspend(producer)
+    checked_at = System.monotonic_time(:millisecond)
+    remaining = Process.read_timer(timer)
+    assert is_integer(remaining) and remaining > 0
+    assert :ok = :gen_tcp.send(socket, <<0x88, 2, 1000::16>>)
+    deadline = System.monotonic_time(:millisecond) + @timeout
+    assert queued_message?(producer, {:gun_ws, gun, stream, {:close, 1000, ""}}, deadline)
+    expiry = {:timeout, timer, :check_timeout}
+    send(producer, expiry)
+    assert queued_message?(producer, expiry, deadline)
+    :ok = :sys.resume(producer)
+
+    assert %{conn_pid: current} = producer_state(producer)
+    assert current != gun
+    assert Process.read_timer(timer) == false
+    assert System.monotonic_time(:millisecond) < checked_at + remaining
+
+    {replacement_socket, replacement_headers} = accept_upgrade(listener)
+    assert_receive {:DOWN, ^monitor, :process, ^gun, _}, @timeout
+
+    send(producer, expiry)
+    assert %{conn_pid: replacement, idle_timer: nil, upgrade_timer: pending} =
+             producer_state(producer)
+
+    assert is_reference(pending)
+    assert replacement != gun
+    upgrade(replacement_socket, replacement_headers)
+    assert_receive :upgraded, @timeout
+    assert %{conn_pid: ^replacement, idle_timer: replacement_timer, upgrade_timer: nil} =
+             producer_state(producer)
+
+    assert is_reference(replacement_timer)
+    assert replacement_timer != timer
+    send(producer, expiry)
+    assert %{conn_pid: ^replacement, idle_timer: ^replacement_timer} = producer_state(producer)
+
+    assert {:error, :timeout} = :gen_tcp.accept(listener, idle_timeout + retry_delay)
+    assert %{conn_pid: ^replacement, upgrade_timer: nil} = producer_state(producer)
+  end
+
   test "the default Gun window delivers separate frames on outstanding demand" do
     assert_separate_frames([], false)
   end
@@ -508,7 +620,7 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     assert String.contains?(extensions, "permessage-deflate") == compression_requested?
     upgrade(socket, headers)
 
-    start_supervised!({Consumer, {producer, self()}})
+    start_supervised!({Consumer, {producer, self(), 2}})
 
     assert :ok = :gen_tcp.send(socket, <<0x81, 5, "first">>)
     assert_receive {:events, ["first"]}, @timeout
@@ -519,6 +631,20 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
   def notify_upgrade(test_pid) do
     send(test_pid, :upgraded)
     {:ok, []}
+  end
+
+  def handle_frame(payload, state, test_pid) do
+    send(test_pid, {:frame_handled, payload, state})
+
+    if payload == "fatal" do
+      receive do
+        :fail_frame -> {:error, :bad_frame, :failed}
+      after
+        @timeout -> raise "timed out waiting to fail the frame"
+      end
+    else
+      {:emit, [payload], :seen}
+    end
   end
 
   defp linked_headers(test_pid, tag) do
@@ -535,11 +661,11 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     end
   end
 
-  defp queued_callback_exit?(producer, child, deadline) do
+  defp queued_message?(producer, message, deadline) do
     case Process.info(producer, :messages) do
       {:messages, messages} ->
         cond do
-          {:EXIT, child, :callback_child_failure} in messages ->
+          message in messages ->
             true
 
           System.monotonic_time(:millisecond) >= deadline ->
@@ -547,7 +673,7 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
 
           true ->
             Process.sleep(5)
-            queued_callback_exit?(producer, child, deadline)
+            queued_message?(producer, message, deadline)
         end
 
       nil ->

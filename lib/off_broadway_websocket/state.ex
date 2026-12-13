@@ -21,6 +21,7 @@ defmodule OffBroadwayWebSocket.State do
   - **ws_retry_fun** – Function computing delays and next-state.
   - **pid**, **conn_pid**, **conn_monitor**, **stream_ref** – Process and stream tracking.
   - **upgrade_timer** – Timer for the pending upgrade.
+  - **idle_timer** – Timer for the current ready session's next idle check.
   - **last_msg_dt**, **queue_size**, **total_demand** – Monitoring and backpressure.
   """
 
@@ -63,6 +64,7 @@ defmodule OffBroadwayWebSocket.State do
     conn_monitor:       nil,
     stream_ref:         nil,
     upgrade_timer:      nil,
+    idle_timer:         nil,
     message_queue:      :queue.new(),
     last_msg_dt:        nil,
     queue_size:         0,
@@ -105,6 +107,7 @@ defmodule OffBroadwayWebSocket.State do
           conn_monitor:       reference() | nil,
           stream_ref:         reference() | nil,
           upgrade_timer:      reference() | nil,
+          idle_timer:         reference() | nil,
           last_msg_dt:        DateTime.t() | nil,
           queue_size:         non_neg_integer(),
           total_demand:       non_neg_integer()
