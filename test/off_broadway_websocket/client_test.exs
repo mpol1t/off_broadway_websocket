@@ -159,10 +159,10 @@ defmodule OffBroadwayWebSocket.ClientTest do
       :meck.unload(:gun)
     end
 
-    test "passes ws_opts from gun_opts to gun.ws_upgrade" do
+    test "passes ws_opts including finite flow to gun.ws_upgrade" do
       url = "wss://example.com"
       path = "/v1/test-endpoint"
-      ws_opts = %{keepalive: 10_000, silence_pings: false}
+      ws_opts = %{keepalive: 10_000, silence_pings: false, flow: 1}
       gun_opts = %{ws_opts: ws_opts, transport: :tls}
       await_timeout = 50
       headers = []

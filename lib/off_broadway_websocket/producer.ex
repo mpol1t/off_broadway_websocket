@@ -28,8 +28,21 @@ defmodule OffBroadwayWebSocket.Producer do
 
   @impl true
   def init(opts) do
+    state = State.new(opts)
+    init_producer(Client.adapter(), state)
+  end
+
+  defp init_producer(Client, %State{gun_opts: %{ws_opts: %{flow: flow}}})
+       when is_integer(flow) and flow > 0 do
+    {:stop,
+     {:invalid_gun_options,
+      "Please omit gun_opts[:ws_opts][:flow] for normal producer operation. " <>
+        "A positive integer sets a finite WebSocket receive window."}}
+  end
+
+  defp init_producer(_adapter, state) do
     send(self(), :connect)
-    {:producer, %{State.new(opts) | pid: self()}}
+    {:producer, %{state | pid: self()}}
   end
 
   @impl true

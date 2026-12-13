@@ -64,6 +64,13 @@ Use `:gun_opts` to configure:
 - HTTP version
 - websocket keepalive and ping behavior
 
+Omit `gun_opts[:ws_opts][:flow]` when using the producer with the built-in Gun
+adapter. Producer startup rejects positive integers for this option because a
+finite receive window requires replenishing Gun credits. Gun credits count
+received frames, while Broadway demand counts emitted payloads. Callers managing
+their own Gun credits can set `:flow` with the low-level
+`OffBroadwayWebSocket.Client.connect/5`.
+
 Example:
 
 ```elixir

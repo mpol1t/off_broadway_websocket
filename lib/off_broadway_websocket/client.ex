@@ -56,14 +56,15 @@ defmodule OffBroadwayWebSocket.Client do
   defp connection_defaults(scheme) when scheme in ["ws", "http"], do: {:tcp, 80}
   defp connection_defaults(_), do: {nil, 80}
 
+  @doc false
+  @spec adapter() :: module()
+  def adapter do
+    Application.get_env(:off_broadway_websocket, :client, __MODULE__)
+  end
+
   @spec connect_once(State.t()) :: {:ok, map()} | {:error, term()}
   def connect_once(state) do
-    client =
-      Application.get_env(
-        :off_broadway_websocket,
-        :client,
-        OffBroadwayWebSocket.Client
-      )
+    client = adapter()
 
     with {:ok, headers} <- resolve_headers(state) do
       client.connect(state.url, state.path, state.gun_opts, state.await_timeout, headers)
