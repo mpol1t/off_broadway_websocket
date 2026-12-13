@@ -6,6 +6,7 @@ defmodule OffBroadwayWebSocket.ClientBehaviour do
   the WebSocket implementation in tests or alternative transports.
   """
 
+  @doc "Opens the transport and returns the connection PID and pending upgrade reference."
   @callback connect(
               url           :: String.t(),
               path          :: String.t(),

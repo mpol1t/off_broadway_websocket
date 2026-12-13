@@ -7,6 +7,7 @@ defmodule OffBroadwayWebSocket.State do
   - **gun_opts** – Options passed directly to Gun for HTTP/WebSocket setup.
   - **ws_timeout** – Idle timeout for WebSocket frames.
   - **await_timeout** – Timeout for synchronous Gun calls.
+  - **upgrade_timeout** – Deadline for a pending WebSocket upgrade.
   - **headers** – HTTP headers for the upgrade.
   - **headers_fn** – Optional callback to refresh upgrade headers before each connect.
   - **on_upgrade** – Optional MFA invoked after websocket upgrade to produce outbound frames.
@@ -19,12 +20,14 @@ defmodule OffBroadwayWebSocket.State do
   - **ws_init_retry_opts**, **ws_retry_opts** – Retry parameters for reconnect logic.
   - **ws_retry_fun** – Function computing delays and next-state.
   - **pid**, **conn_pid**, **conn_monitor**, **stream_ref** – Process and stream tracking.
+  - **upgrade_timer** – Timer for the pending upgrade.
   - **last_msg_dt**, **queue_size**, **total_demand** – Monitoring and backpressure.
   """
 
   @default_min_demand         10
   @default_max_demand         100
   @default_await_timeout      10_000
+  @default_upgrade_timeout    10_000
   @default_ws_reconnect_delay 10_000
   @default_ws_max_retries     5
   @default_telemetry_id       :websocket_producer
@@ -38,6 +41,7 @@ defmodule OffBroadwayWebSocket.State do
     gun_opts:           %{},
     ws_timeout:         nil,
     await_timeout:      @default_await_timeout,
+    upgrade_timeout:    @default_upgrade_timeout,
     headers:            [],
     headers_fn:         nil,
     on_upgrade:         nil,
@@ -58,6 +62,7 @@ defmodule OffBroadwayWebSocket.State do
     conn_pid:           nil,
     conn_monitor:       nil,
     stream_ref:         nil,
+    upgrade_timer:      nil,
     message_queue:      :queue.new(),
     last_msg_dt:        nil,
     queue_size:         0,
@@ -81,6 +86,7 @@ defmodule OffBroadwayWebSocket.State do
           gun_opts:           map(),
           ws_timeout:         non_neg_integer() | nil,
           await_timeout:      non_neg_integer(),
+          upgrade_timeout:    pos_integer(),
           headers:            [{String.t(), String.t()}],
           headers_fn:         (() -> [{String.t(), String.t()}] | {:ok, [{String.t(), String.t()}]} | {:error, term()}) | nil,
           on_upgrade:         {module(), atom(), [term()]} | nil,
@@ -98,6 +104,7 @@ defmodule OffBroadwayWebSocket.State do
           conn_pid:           pid() | nil,
           conn_monitor:       reference() | nil,
           stream_ref:         reference() | nil,
+          upgrade_timer:      reference() | nil,
           last_msg_dt:        DateTime.t() | nil,
           queue_size:         non_neg_integer(),
           total_demand:       non_neg_integer()
@@ -114,6 +121,7 @@ defmodule OffBroadwayWebSocket.State do
   - **:gun_opts**, defaults to `%{}`
   - **:ws_timeout**, defaults to `nil`
   - **:await_timeout**, defaults to #{@default_await_timeout}
+  - **:upgrade_timeout**, defaults to #{@default_upgrade_timeout} milliseconds
   - **:headers**, defaults to `[]`
   - **:headers_fn**, defaults to `nil`
   - **:on_upgrade**, defaults to `nil`
@@ -141,6 +149,7 @@ defmodule OffBroadwayWebSocket.State do
       gun_opts:           Keyword.get(opts,    :gun_opts,      %{}),
       ws_timeout:         Keyword.get(opts,    :ws_timeout,    nil),
       await_timeout:      Keyword.get(opts,    :await_timeout, @default_await_timeout),
+      upgrade_timeout:    Keyword.get(opts,    :upgrade_timeout, @default_upgrade_timeout),
       headers:            Keyword.get(opts,    :headers,       []),
       headers_fn:         Keyword.get(opts,    :headers_fn,    nil),
       on_upgrade:         Keyword.get(opts,    :on_upgrade,    nil),

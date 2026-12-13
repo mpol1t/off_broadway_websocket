@@ -4,6 +4,7 @@ defmodule OffBroadwayWebSocket.ClientTransportTest do
   alias OffBroadwayWebSocket.Client
 
   @timeout 3_000
+  @stalled_tls_await_timeout 1_000
 
   test "wss initiates TLS on a nonstandard port" do
     # The TLS handshake record (22) starts with a ClientHello message (1).
@@ -46,12 +47,13 @@ defmodule OffBroadwayWebSocket.ClientTransportTest do
           assert :closed = receive_eof(socket, deadline)
         end)
 
+      # Allow TLS startup under coverage instrumentation. The peer never answers ClientHello.
       assert {:error, :timeout} =
                Client.connect(
                  "wss://127.0.0.1:#{port}",
                  "/socket",
                  %{supervise: unquote(supervise), tls_opts: [verify: :verify_none]},
-                 100
+                 @stalled_tls_await_timeout
                )
 
       Task.await(peer, @timeout)

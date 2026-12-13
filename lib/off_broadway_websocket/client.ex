@@ -22,12 +22,15 @@ defmodule OffBroadwayWebSocket.Client do
     - **url**: The base URL for the WebSocket connection (e.g., "wss://example.com").
     - **path**: The WebSocket path to upgrade to (e.g., "/ws").
     - **gun_opts**: Options passed to `:gun.open/3`.
-    - **await_timeout**: How long to wait for the connection to become ready.
+    - **await_timeout**: How long to wait for the transport to come up.
     - **headers**: Optional headers for the WebSocket upgrade.
 
   ## Returns
-    - **{:ok, %{conn_pid: pid(), stream_ref: reference()}}** on a successful connection and upgrade.
-    - **{:error, reason}** if the connection or upgrade fails.
+    - **{:ok, %{conn_pid: pid(), stream_ref: reference()}}** once the transport is up
+      and Gun has accepted the upgrade request. The reference identifies the pending
+      upgrade. Listen for a matching `:gun_upgrade` message to confirm success.
+    - **{:error, reason}** if transport setup fails. The upgrade outcome arrives
+      asynchronously in a Gun message.
   """
   @spec connect(
           url :: String.t(),
@@ -84,17 +87,19 @@ defmodule OffBroadwayWebSocket.Client do
         {:ok, %{conn_pid: conn_pid, stream_ref: stream_ref}}
 
       {:error, _reason} = error ->
-        abort_setup(conn_pid)
+        abort_attempt(conn_pid)
         error
     end
   catch
     kind, reason ->
-      abort_setup(conn_pid)
+      abort_attempt(conn_pid)
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp abort_setup(conn_pid) do
-    # Gun can be blocked in TLS setup and unable to handle a shutdown cast.
+  @doc false
+  @spec abort_attempt(pid()) :: :ok
+  def abort_attempt(conn_pid) do
+    # A shutdown cast can wait for TLS setup or for an unanswered HTTP request.
     # Unlink first because supervise: false starts Gun linked to this caller.
     monitor = Process.monitor(conn_pid)
     Process.unlink(conn_pid)

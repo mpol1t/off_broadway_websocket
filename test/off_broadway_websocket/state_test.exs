@@ -60,6 +60,7 @@ defmodule OffBroadwayWebSocket.StateTest do
       assert state.min_demand         == 10
       assert state.max_demand         == 100
       assert state.await_timeout      == 10_000
+      assert state.upgrade_timeout    == 10_000
       assert state.gun_opts           == %{}
       assert state.ws_timeout         == nil
       assert state.headers            == []

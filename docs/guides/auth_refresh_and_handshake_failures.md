@@ -33,11 +33,22 @@ If it raises or returns an invalid value, the connect attempt fails with a typed
 
 ## Handshake failures
 
-When the websocket upgrade returns an HTTP status >= 400, the producer stops with:
+The WebSocket upgrade remains pending after Gun accepts the request.
+Informational responses such as HTTP 103 leave it pending. After Gun confirms
+the upgrade, the producer runs its bootstrap callback, if configured, before
+marking the WebSocket ready.
+
+For any final HTTP response that declines the upgrade, including 200, 302,
+401 and 5xx responses, the producer stops with:
 
 - `{:handshake_failure, {status, headers}}`
 
 Both `:nofin` and `:fin` response variants are handled.
+
+The producer waits up to `:upgrade_timeout` milliseconds for confirmation. The
+default is `10_000`. If the deadline expires or Gun reports an error that aborts
+the pending upgrade, the producer retires the connection and applies its
+configured retry policy. Any replacement attempt resolves `:headers_fn` again.
 
 ## Operational guidance
 

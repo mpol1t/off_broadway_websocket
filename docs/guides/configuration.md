@@ -9,8 +9,10 @@
 
 ## Common optional settings
 
-- `:ws_timeout` - idle timeout in milliseconds
-- `:await_timeout` - timeout for `:gun.await_up/2`
+- `:ws_timeout` - idle timeout in milliseconds, checked after the WebSocket is ready
+- `:await_timeout` - timeout in milliseconds for the transport to come up via `:gun.await_up/2`
+- `:upgrade_timeout` - positive integer deadline in milliseconds for Gun to confirm the
+  WebSocket upgrade after accepting its request. Defaults to `10_000`.
 - `:headers` - websocket upgrade headers
 - `:headers_fn` - optional zero-arity callback for per-connect header refresh
 - `:telemetry_id` - prefix for telemetry events
@@ -21,6 +23,12 @@
 
 - `:ws_retry_opts` - retry state map
 - `:ws_retry_fun` - function used to compute the next retry state
+
+A pending upgrade that times out or receives an aborting Gun error follows the
+producer's retry policy. A final HTTP response that declines the upgrade stops
+the producer with `{:handshake_failure, {status, headers}}`. See
+[Auth Refresh and Handshake Failures](auth_refresh_and_handshake_failures.md).
+An invalid `:upgrade_timeout` stops startup with `{:invalid_upgrade_timeout, value}`.
 
 The default retry state is:
 
