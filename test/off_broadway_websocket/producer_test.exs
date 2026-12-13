@@ -63,6 +63,20 @@ defmodule OffBroadwayWebSocket.ProducerTest do
   setup :verify_on_exit!
 
   describe "init/1" do
+    test "passes finite flow to a custom client" do
+      test_pid = self()
+      gun_opts = %{ws_opts: %{flow: 1}}
+
+      expect(OffBroadwayWebSocket.MockClient, :connect, fn _url, _path, opts, _await, _headers ->
+        send(test_pid, {:custom_client_options, opts})
+        {:ok, %{conn_pid: nil, stream_ref: make_ref()}}
+      end)
+
+      assert {:ok, producer} = Producer.start_link(Keyword.put(@test_opts, :gun_opts, gun_opts))
+      assert_receive {:custom_client_options, ^gun_opts}, 500
+      GenStage.stop(producer)
+    end
+
     test "successful connection" do
       expect(OffBroadwayWebSocket.MockClient, :connect, fn _url, _path, _opts, _await, _headers ->
         {:ok, %{conn_pid: :fake, stream_ref: :ref}}
