@@ -18,7 +18,7 @@ Add the dependency to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:off_broadway_websocket, "~> 2.0.0"}
+    {:off_broadway_websocket, "~> 3.0.0"}
   ]
 end
 ```

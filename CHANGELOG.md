@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [3.0.0] - 2026-12-13
+
+### Changed
+
+- The Broadway producer's built-in Gun adapter rejects nonzero `gun_opts[:retry]` and any `gun_opts[:retry_fun]`. Remove these options and use `:ws_retry_opts` and `:ws_retry_fun` to configure reconnects.
+- The built-in producer adapter rejects finite Gun WebSocket receive windows. Remove positive integer values from `gun_opts[:ws_opts][:flow]` in producer configuration. Standalone `OffBroadwayWebSocket.Client.connect/5` still supports Gun retry and flow options.
+
+### Added
+
+- Add `:upgrade_timeout`, a separate deadline for pending WebSocket upgrades that defaults to 10,000 milliseconds. A timeout retires the attempt and follows the producer retry policy.
+
+### Fixed
+
+- Give the producer sole ownership of Gun attempts. Release failed connections, schedule at most one replacement per retirement, and ignore late frames and idle timers from retired sessions.
+- Keep informational HTTP responses pending and report final upgrade rejections as `{:handshake_failure, {status, headers}}`.
+- Validate all bootstrap frames before submitting any of them. Reset the retry budget after successful bootstrap when the session becomes ready.
+- Measure ready WebSocket idle deadlines in monotonic milliseconds and rearm early checks for the remaining time. Review subsecond `:ws_timeout` values when upgrading since they now expire at the configured duration.
+
 ## [2.0.1] - 2026-12-05
 
 ### Security
