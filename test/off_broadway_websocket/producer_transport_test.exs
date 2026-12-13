@@ -226,6 +226,7 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
       retry_opts = %{delay: 40, retries_left: 2, max_retries: 2}
       failure = unquote(failure)
       upgrade_timeout = if failure == :upgrade_timeout, do: 750, else: 10_000
+      idle_timeout = 250
       handler = make_ref()
 
       :ok =
@@ -247,7 +248,7 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
              url: url,
              path: "/socket",
              upgrade_timeout: upgrade_timeout,
-             ws_timeout: 50,
+             ws_timeout: idle_timeout,
              gun_opts: %{supervise: unquote(supervise)},
              ws_retry_opts: retry_opts,
              ws_retry_fun: fn opts ->
@@ -264,14 +265,15 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
                conn_pid: gun,
                conn_monitor: conn_monitor,
                stream_ref: stream,
-               upgrade_timer: timer
+               upgrade_timer: timer,
+               idle_timer: nil
              } = producer_state(producer)
       monitor = Process.monitor(gun)
 
       case failure do
         :upgrade_timeout ->
           # The peer stays silent past ws_timeout while the upgrade deadline is armed.
-          refute_receive {:retry, _}, 100
+          refute_receive {:retry, _}, idle_timeout + 50
           assert_receive {:failure, :upgrade_timeout}, @timeout
 
         :stream_error ->
@@ -588,6 +590,37 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
   end
 
+  test "a quiet ready Gun connection expires at a subsecond idle deadline" do
+    {listener, url} = listen()
+    test_pid = self()
+    telemetry_id = :quiet_ready_peer
+
+    :ok =
+      :telemetry.attach_many(
+        telemetry_id,
+        [[telemetry_id, :connection, :success], [telemetry_id, :connection, :timeout]],
+        fn [_, :connection, event], _, _, pid ->
+          send(pid, {event, System.monotonic_time(:millisecond)})
+        end,
+        test_pid
+      )
+
+    on_exit(fn -> :telemetry.detach(telemetry_id) end)
+
+    producer =
+      start_supervised!(
+        {Producer, [url: url, path: "/socket", ws_timeout: 100, telemetry_id: telemetry_id]}
+      )
+
+    {socket, headers} = accept_upgrade(listener)
+    assert %{idle_timer: nil, last_activity_ms: nil} = producer_state(producer)
+
+    upgrade(socket, headers)
+    assert_receive {:success, ready_at}, @timeout
+    assert_receive {:timeout, expired_at}, 800
+    assert expired_at - ready_at in 90..800
+  end
+
   test "closing a ready retry-zero session invalidates even an already queued idle check" do
     {listener, url} = listen()
     idle_timeout = 1_500
@@ -646,7 +679,8 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     send(producer, expiry)
     assert %{conn_pid: ^replacement, idle_timer: ^replacement_timer} = producer_state(producer)
 
-    assert {:error, :timeout} = :gen_tcp.accept(listener, idle_timeout + retry_delay)
+    # Observe the replacement before its own valid idle deadline.
+    assert {:error, :timeout} = :gen_tcp.accept(listener, 3 * retry_delay)
     assert %{conn_pid: ^replacement, upgrade_timer: nil} = producer_state(producer)
   end
 

@@ -191,21 +191,20 @@ defmodule OffBroadwayWebSocket.Producer do
         %State{idle_timer: timer, conn_pid: pid, stream_ref: ref, upgrade_timer: nil} = state
       )
       when is_reference(timer) and is_pid(pid) and is_reference(ref) do
-    if stale_connection?(state.last_msg_dt, state.ws_timeout) do
+    remaining = state.last_activity_ms + state.ws_timeout - System.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      {:noreply, [], schedule_idle_check(state, remaining)}
+    else
       Logger.error("[#{@me}] timeout, closing")
 
       Telemetry.timeout(state)
       retire_and_reconnect(state)
-    else
-      {:noreply, [], schedule_idle_check(state)}
     end
   end
 
   def handle_info({:timeout, _timer, :check_timeout}, state), do: {:noreply, [], state}
   def handle_info(:check_timeout, state), do: {:noreply, [], state}
-
-  defp stale_connection?(nil, _),       do: true
-  defp stale_connection?(dt,  timeout), do: DateTime.diff(DateTime.utc_now(), dt, :second) > div(timeout, 1000)
 
   @impl true
   def handle_demand(incoming, state), do: dispatch_events(%State{state | total_demand: state.total_demand + incoming})
@@ -358,22 +357,20 @@ defmodule OffBroadwayWebSocket.Producer do
   defp mark_connection_ready(%State{} = state) do
     Process.cancel_timer(state.upgrade_timer)
 
-    ready_state = %State{
-      state
-      | upgrade_timer: nil,
-        last_msg_dt: DateTime.utc_now(),
-        ws_retry_opts: state.ws_init_retry_opts
-    }
+    ready_state =
+      %State{state | upgrade_timer: nil, ws_retry_opts: state.ws_init_retry_opts}
+      |> State.update_last_msg_dt()
+      |> schedule_idle_check(state.ws_timeout)
 
     Telemetry.success(ready_state)
-    schedule_idle_check(ready_state)
+    ready_state
   end
 
-  defp schedule_idle_check(%State{ws_timeout: nil} = state), do: state
+  defp schedule_idle_check(state, nil), do: state
 
-  defp schedule_idle_check(%State{ws_timeout: ws_timeout} = state) do
-    timer = :erlang.start_timer(ws_timeout, self(), :check_timeout)
-    Logger.debug(fn -> "[#{@me}] scheduled timeout check in #{ws_timeout / 1_000}s" end)
+  defp schedule_idle_check(state, delay) do
+    timer = :erlang.start_timer(delay, self(), :check_timeout)
+    Logger.debug(fn -> "[#{@me}] scheduled timeout check in #{delay}ms" end)
     %State{state | idle_timer: timer}
   end
 
@@ -462,7 +459,8 @@ defmodule OffBroadwayWebSocket.Producer do
         conn_monitor: nil,
         stream_ref: nil,
         upgrade_timer: nil,
-        idle_timer: nil
+        idle_timer: nil,
+        last_activity_ms: nil
     }
   end
 

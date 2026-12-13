@@ -160,6 +160,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
     test "schedules timeout when ws_timeout set" do
       conn = self()
       state = %{pending_state() | ws_timeout: 100}
+      started_at = System.monotonic_time(:millisecond)
 
       capture =
         capture_log(fn ->
@@ -168,6 +169,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
           assert new_state.conn_pid == conn
           assert new_state.stream_ref == :ref
+          assert_activity_recorded(new_state, started_at)
           idle_timer = new_state.idle_timer
           assert is_reference(idle_timer)
           assert_receive {:timeout, ^idle_timer, :check_timeout}, 200
@@ -751,13 +753,15 @@ defmodule OffBroadwayWebSocket.ProducerTest do
   
 
   describe "handle_info for ws frames" do
-    test ":pong updates last_msg_dt" do
+    test ":pong refreshes liveness" do
       state = ready_state()
+      started_at = System.monotonic_time(:millisecond)
 
       assert {:noreply, [], new_state} =
                Producer.handle_info({:gun_ws, self(), state.stream_ref, :pong}, state)
 
       assert new_state.last_msg_dt != nil
+      assert_activity_recorded(new_state, started_at)
     end
 
     test ":ping no change" do
@@ -768,7 +772,12 @@ defmodule OffBroadwayWebSocket.ProducerTest do
     end
 
     test "requires both frame identifiers to match a ready session" do
-      state = %{ready_state() | total_demand: 1}
+      state = %{
+        ready_state()
+        | total_demand: 1,
+          idle_timer: make_ref(),
+          last_activity_ms: System.monotonic_time(:millisecond) - 1_000
+      }
       pid = state.conn_pid
       ref = state.stream_ref
 
@@ -802,11 +811,13 @@ defmodule OffBroadwayWebSocket.ProducerTest do
     test "text dispatches when demand" do
       msg = "hi"
       state = %{ready_state() | total_demand: 1}
+      started_at = System.monotonic_time(:millisecond)
 
       {:noreply, [^msg], new_state} =
         Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, msg}}, state)
 
       assert new_state.queue_size == 0
+      assert_activity_recorded(new_state, started_at)
     end
 
     test "frame_handler emit path can emit many payloads and update handler state" do
@@ -819,6 +830,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
         )
         | total_demand: 2
       }
+      started_at = System.monotonic_time(:millisecond)
 
       {:noreply, ["hi", "hi-extra"], new_state} =
         Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, "hi"}}, state)
@@ -827,6 +839,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       assert new_state.queue_size == 0
       assert new_state.frame_handler_state == %{seen: ["hi"]}
       assert new_state.last_msg_dt != nil
+      assert_activity_recorded(new_state, started_at)
     end
 
     test "frame_handler skip path emits nothing and still refreshes liveness" do
@@ -839,6 +852,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
         )
         | total_demand: 1
       }
+      started_at = System.monotonic_time(:millisecond)
 
       assert {:noreply, [], new_state} =
                Producer.handle_info({:gun_ws, self(), state.stream_ref, {:text, "hb"}}, state)
@@ -846,6 +860,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       assert_receive {:frame_handler_called, :skip, "hb", %{seen: []}}, 200
       assert new_state.queue_size == 0
       assert new_state.last_msg_dt != nil
+      assert_activity_recorded(new_state, started_at)
       assert new_state.frame_handler_state == %{seen: [], skipped: "hb"}
     end
 
@@ -998,7 +1013,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       state = %{
         ready_state()
         | idle_timer: timer,
-          last_msg_dt: DateTime.add(DateTime.utc_now(), -10, :second),
+          last_msg_dt: DateTime.add(DateTime.utc_now(), 10, :second),
+          last_activity_ms: System.monotonic_time(:millisecond) - 100,
           pid: conn,
           ws_timeout: 100,
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
@@ -1027,6 +1043,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           {:noreply, [], new_state} = Producer.handle_info(expiry, state)
           assert new_state.conn_pid == nil
           assert new_state.idle_timer == nil
+          assert new_state.last_activity_ms == nil
           assert {:noreply, [], ^new_state} = Producer.handle_info(expiry, new_state)
         end)
 
@@ -1035,30 +1052,40 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       assert_receive {:to, %{count: 1}, %{}}, 500
       assert_receive :connect, 200
       refute_receive :connect, 20
+      refute_received :down
+      refute_received {:to, _, _}
 
       :meck.unload(:gun)
       :telemetry.detach(:to)
     end
 
-    test "recent last_msg_dt reschedules" do
+    test "an early check reschedules only the remaining idle time" do
       timer = make_ref()
       expiry = {:timeout, timer, :check_timeout}
+      activity_at = System.monotonic_time(:millisecond) - 20_000
+      ws_timeout = 30_000
+      deadline = activity_at + ws_timeout
 
       state = %{
         ready_state()
-        | last_msg_dt: DateTime.utc_now(),
+        | last_msg_dt: DateTime.add(DateTime.utc_now(), -60, :second),
+          last_activity_ms: activity_at,
           idle_timer: timer,
-          ws_timeout: 100,
+          ws_timeout: ws_timeout,
           pid: self()
       }
 
+      checked_at = System.monotonic_time(:millisecond)
       assert {:noreply, [], rescheduled} = Producer.handle_info(expiry, state)
       next_timer = rescheduled.idle_timer
       assert is_reference(next_timer)
       assert next_timer != timer
       assert rescheduled == %{state | idle_timer: next_timer}
       assert {:noreply, [], ^rescheduled} = Producer.handle_info(expiry, rescheduled)
-      assert_receive {:timeout, ^next_timer, :check_timeout}, 200
+      remaining = Process.cancel_timer(next_timer)
+      read_at = System.monotonic_time(:millisecond)
+      assert is_integer(remaining)
+      assert remaining in (deadline - read_at - 1)..(deadline - checked_at + 1)
     end
 
     test "obsolete callbacks leave disconnected, pending and ready state unchanged" do
@@ -1347,6 +1374,11 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
   defp pending_state do
     %{State.new(@test_opts) | conn_pid: self(), stream_ref: :ref, pid: self(), upgrade_timer: make_ref()}
+  end
+
+  defp assert_activity_recorded(state, started_at) do
+    assert is_integer(state.last_activity_ms)
+    assert state.last_activity_ms in started_at..System.monotonic_time(:millisecond)
   end
 
   defp ready_state(opts \\ @test_opts) do
