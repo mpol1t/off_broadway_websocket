@@ -1,7 +1,7 @@
 defmodule OffBroadwayWebSocket.ProducerTransportTest do
   use ExUnit.Case, async: false
 
-  alias OffBroadwayWebSocket.{Client, Producer}
+  alias OffBroadwayWebSocket.{Client, Producer, State}
 
   @timeout 3_000
 
@@ -315,6 +315,55 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
       refute_receive {:retry, _}, 0
       refute_receive {:failure, _}, 0
     end
+  end
+
+  test "bootstrap failures exhaust the retry budget across real Gun upgrades" do
+    {listener, url} = listen()
+    initial = %{delay: 10, retries_left: 2, max_retries: 2}
+    reduced = %{initial | delay: 20, retries_left: 1}
+    producer = start_bootstrap_producer(url, initial)
+    monitor = Process.monitor(producer)
+
+    fail_bootstrap(listener, producer, initial)
+    fail_bootstrap(listener, producer, reduced)
+
+    assert_receive {:DOWN, ^monitor, :process, ^producer,
+                    {:connection_failure, :max_retries_exhausted}}, @timeout
+
+    assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+    refute_receive {:failure, _, _}, 0
+    refute_receive {:retry, _}, 0
+    refute_receive {:success, _, _}, 0
+  end
+
+  test "a ready session restores the retry budget for later bootstrap failures" do
+    {listener, url} = listen()
+    initial = %{delay: 10, retries_left: 2, max_retries: 2}
+    reduced = %{initial | delay: 20, retries_left: 1}
+    producer = start_bootstrap_producer(url, initial)
+    monitor = Process.monitor(producer)
+    endpoint = url <> "/socket"
+
+    fail_bootstrap(listener, producer, initial)
+
+    {socket, headers} = accept_upgrade(listener)
+    assert %{ws_retry_opts: ^reduced} = producer_state(producer)
+    upgrade(socket, headers)
+    assert_receive {:bootstrap_started, ^producer}, @timeout
+    send(producer, {:bootstrap_result, {:ok, []}})
+    assert_receive {:success, %{count: 1}, %{url: ^endpoint}}, @timeout
+    assert %{upgrade_timer: nil, ws_retry_opts: ^initial} = producer_state(producer)
+    assert :ok = :gen_tcp.close(socket)
+
+    fail_bootstrap(listener, producer, initial)
+    fail_bootstrap(listener, producer, reduced)
+
+    assert_receive {:DOWN, ^monitor, :process, ^producer,
+                    {:connection_failure, :max_retries_exhausted}}, @timeout
+
+    refute_receive {:failure, _, _}, 0
+    refute_receive {:retry, _}, 0
+    refute_receive {:success, _, _}, 0
   end
 
   test "a transport drop during upgrade uses the producer delay and refreshes headers once" do
@@ -645,6 +694,64 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     else
       {:emit, [payload], :seen}
     end
+  end
+
+  def bootstrap_result(test_pid) do
+    send(test_pid, {:bootstrap_started, self()})
+
+    receive do
+      {:bootstrap_result, result} -> result
+    after
+      @timeout -> raise "timed out waiting for a bootstrap result"
+    end
+  end
+
+  defp start_bootstrap_producer(url, retry_opts) do
+    test_pid = self()
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        [
+          [:websocket_producer, :connection, :failure],
+          [:websocket_producer, :connection, :success]
+        ],
+        fn [:websocket_producer, :connection, event], measurements, metadata, _config ->
+          send(test_pid, {event, measurements, metadata})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    start_supervised!(
+      {Producer,
+       [
+         url: url,
+         path: "/socket",
+         gun_opts: %{retry: 0},
+         ws_retry_opts: retry_opts,
+         ws_retry_fun: fn opts ->
+           send(test_pid, {:retry, opts})
+           %{State.default_ws_retry_fun(opts) | delay: opts.delay + 10}
+         end,
+         on_upgrade: {__MODULE__, :bootstrap_result, [test_pid]}
+       ]},
+      restart: :temporary
+    )
+  end
+
+  defp fail_bootstrap(listener, producer, retry_opts) do
+    {socket, headers} = accept_upgrade(listener)
+    upgrade(socket, headers)
+    assert_receive {:bootstrap_started, ^producer}, @timeout
+    send(producer, {:bootstrap_result, {:error, :subscribe_failed}})
+
+    assert_receive {:failure, %{count: 1}, %{reason: {:bootstrap_failure, :subscribe_failed}}}, @timeout
+    assert_receive {:retry, ^retry_opts}, @timeout
+    assert {:error, :closed} = :gen_tcp.recv(socket, 0, @timeout)
+    refute_receive {:success, _, _}, 0
   end
 
   defp linked_headers(test_pid, tag) do

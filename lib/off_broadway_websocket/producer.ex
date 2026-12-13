@@ -89,8 +89,6 @@ defmodule OffBroadwayWebSocket.Producer do
       when is_pid(conn_pid) and is_reference(timer) do
     Logger.debug(fn -> "[#{@me}] WebSocket upgraded" end)
 
-    state = %{state | ws_retry_opts: state.ws_init_retry_opts}
-
     case run_on_upgrade(state) do
       {:ok, ready_state} ->
         ready_state
@@ -295,15 +293,36 @@ defmodule OffBroadwayWebSocket.Producer do
   defp run_on_upgrade(%State{on_upgrade: nil} = state), do: {:ok, state}
 
   defp run_on_upgrade(%State{on_upgrade: {module, function, args}} = state) do
-    with {:ok, frames} <- apply(module, function, args),
+    with {:ok, frames} <- validate_on_upgrade_result(apply(module, function, args)),
          {:ok, _sent} <- send_outbound_frames(state.conn_pid, state.stream_ref, frames) do
       {:ok, state}
     else
       {:error, reason} -> {:error, reason, state}
-      other -> {:error, {:invalid_on_upgrade_result, other}, state}
     end
   rescue
     error -> {:error, {:on_upgrade_exception, error}, state}
+  end
+
+  defp validate_on_upgrade_result({:ok, frames} = result) do
+    if valid_outbound_frames?(frames), do: result, else: {:error, {:invalid_on_upgrade_result, result}}
+  end
+
+  defp validate_on_upgrade_result({:error, _reason} = error), do: error
+  defp validate_on_upgrade_result(other), do: {:error, {:invalid_on_upgrade_result, other}}
+
+  defp valid_outbound_frames?([]), do: true
+
+  defp valid_outbound_frames?([{kind, payload} | rest]) when kind in [:text, :binary] do
+    valid_iodata?(payload) and valid_outbound_frames?(rest)
+  end
+
+  defp valid_outbound_frames?(_), do: false
+
+  defp valid_iodata?(payload) do
+    _size = :erlang.iolist_size(payload)
+    true
+  rescue
+    ArgumentError -> false
   end
 
   defp send_outbound_frames(_conn_pid, _stream_ref, []), do: {:ok, :empty}
@@ -338,9 +357,16 @@ defmodule OffBroadwayWebSocket.Producer do
 
   defp mark_connection_ready(%State{} = state) do
     Process.cancel_timer(state.upgrade_timer)
-    Telemetry.success(state)
-    %State{state | upgrade_timer: nil, last_msg_dt: DateTime.utc_now()}
-    |> schedule_idle_check()
+
+    ready_state = %State{
+      state
+      | upgrade_timer: nil,
+        last_msg_dt: DateTime.utc_now(),
+        ws_retry_opts: state.ws_init_retry_opts
+    }
+
+    Telemetry.success(ready_state)
+    schedule_idle_check(ready_state)
   end
 
   defp schedule_idle_check(%State{ws_timeout: nil} = state), do: state
