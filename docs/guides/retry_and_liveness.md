@@ -26,15 +26,19 @@ pending upgrade.
 
 ## Liveness
 
-Liveness is refreshed by:
+The idle deadline starts when Gun confirms the WebSocket upgrade and any
+configured bootstrap succeeds. The producer measures `:ws_timeout` in monotonic
+milliseconds from readiness or the most recent activity on that ready session.
 
-- inbound data payloads
-- inbound pong frames
-- `{:skip, new_state}` frame-handler results
+The deadline is refreshed by inbound data and pong frames delivered to the
+producer, including data the frame handler accepts with `{:skip, new_state}`.
+If a check runs before the latest deadline, it waits only for the remaining
+time. When the deadline expires, the producer emits a timeout event and
+reconnects.
 
-The producer checks inactivity on ready WebSocket sessions with `:ws_timeout`.
-
-If the websocket is idle beyond that timeout, the producer treats it as a timeout failure and reconnects.
+`ws_timeout: nil` (the default) disables idle checks. The transport startup
+deadline (`:await_timeout`) and the pending upgrade deadline
+(`:upgrade_timeout`) apply independently.
 
 ## Important consequence
 

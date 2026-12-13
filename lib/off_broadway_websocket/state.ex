@@ -22,6 +22,7 @@ defmodule OffBroadwayWebSocket.State do
   - **pid**, **conn_pid**, **conn_monitor**, **stream_ref** – Process and stream tracking.
   - **upgrade_timer** – Timer for the pending upgrade.
   - **idle_timer** – Timer for the current ready session's next idle check.
+  - **last_activity_ms** – Ready-session activity timestamp in monotonic milliseconds.
   - **last_msg_dt**, **queue_size**, **total_demand** – Monitoring and backpressure.
   """
 
@@ -67,6 +68,7 @@ defmodule OffBroadwayWebSocket.State do
     idle_timer:         nil,
     message_queue:      :queue.new(),
     last_msg_dt:        nil,
+    last_activity_ms:   nil,
     queue_size:         0,
     total_demand:       0
   ]
@@ -109,6 +111,7 @@ defmodule OffBroadwayWebSocket.State do
           upgrade_timer:      reference() | nil,
           idle_timer:         reference() | nil,
           last_msg_dt:        DateTime.t() | nil,
+          last_activity_ms:   integer() | nil,
           queue_size:         non_neg_integer(),
           total_demand:       non_neg_integer()
         }
@@ -199,10 +202,9 @@ defmodule OffBroadwayWebSocket.State do
 
   def update_on_msg(state, msg) do
     %__MODULE__{
-      state
+      update_last_msg_dt(state)
       | message_queue: :queue.in(msg, state.message_queue),
-        queue_size:    state.queue_size + 1,
-        last_msg_dt:   DateTime.utc_now()
+        queue_size:    state.queue_size + 1
     }
   end
 
@@ -216,7 +218,13 @@ defmodule OffBroadwayWebSocket.State do
     end)
   end
 
-  def update_last_msg_dt(state), do: %__MODULE__{state | last_msg_dt: DateTime.utc_now()}
+  def update_last_msg_dt(state) do
+    %__MODULE__{
+      state
+      | last_msg_dt: DateTime.utc_now(),
+        last_activity_ms: System.monotonic_time(:millisecond)
+    }
+  end
 
   def reset_frame_handler_state(state) do
     %__MODULE__{state | frame_handler_state: state.frame_handler_init_state}
