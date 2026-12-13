@@ -32,6 +32,11 @@ defmodule OffBroadwayWebSocket.Producer do
     init_producer(Client.adapter(), state)
   end
 
+  defp init_producer(_adapter, %State{upgrade_timeout: timeout})
+       when not is_integer(timeout) or timeout <= 0 do
+    {:stop, {:invalid_upgrade_timeout, timeout}}
+  end
+
   defp init_producer(Client, %State{gun_opts: %{ws_opts: %{flow: flow}}})
        when is_integer(flow) and flow > 0 do
     {:stop,
@@ -74,15 +79,17 @@ defmodule OffBroadwayWebSocket.Producer do
   end
 
   @impl true
-  def handle_info({:gun_up, _pid, :http}, state), do: {:noreply, [], state}
+  def handle_info({:gun_up, _pid, _protocol}, state), do: {:noreply, [], state}
 
   @impl true
   def handle_info(
         {:gun_upgrade, conn_pid, stream_ref, ["websocket"], _headers},
-        %State{conn_pid: conn_pid, stream_ref: stream_ref} = state
+        %State{conn_pid: conn_pid, stream_ref: stream_ref, upgrade_timer: timer} = state
       )
-      when is_pid(conn_pid) do
+      when is_pid(conn_pid) and is_reference(timer) do
     Logger.debug(fn -> "[#{@me}] WebSocket upgraded" end)
+
+    state = %{state | ws_retry_opts: state.ws_init_retry_opts}
 
     case run_on_upgrade(state) do
       {:ok, ready_state} ->
@@ -101,9 +108,10 @@ defmodule OffBroadwayWebSocket.Producer do
   @impl true
   def handle_info(
         {:gun_response, conn_pid, stream_ref, fin, status, headers},
-        %State{conn_pid: conn_pid, stream_ref: stream_ref} = state
+        %State{conn_pid: conn_pid, stream_ref: stream_ref, upgrade_timer: timer} = state
       )
-      when is_pid(conn_pid) and fin in [:fin, :nofin] and status >= 400 do
+      when is_pid(conn_pid) and is_reference(timer) and fin in [:fin, :nofin] and
+             is_integer(status) and status >= 200 do
     Logger.error(
       "[#{@me}] WebSocket handshake failed with status #{status}, headers: #{inspect(headers)}"
     )
@@ -114,7 +122,18 @@ defmodule OffBroadwayWebSocket.Producer do
   def handle_info({:gun_response, _pid, _ref, _fin, _status, _headers}, state),
     do: {:noreply, [], state}
 
+  def handle_info({:gun_inform, _pid, _ref, _status, _headers}, state),
+    do: {:noreply, [], state}
+
+  # A retired HTTP attempt can still send body messages during graceful shutdown.
+  def handle_info({:gun_data, _pid, _ref, _fin, _data}, state), do: {:noreply, [], state}
+  def handle_info({:gun_trailers, _pid, _ref, _trailers}, state), do: {:noreply, [], state}
+
   @impl true
+  def handle_info({:gun_ws, _pid, _ref, _msg}, %State{upgrade_timer: timer} = state)
+      when is_reference(timer),
+      do: {:noreply, [], state}
+
   def handle_info({:gun_ws, pid, ref, msg}, state) do
     case Handlers.normalize(msg) do
       {:data, payload}  -> handle_data_frame(pid, payload, state)
@@ -125,9 +144,19 @@ defmodule OffBroadwayWebSocket.Producer do
   end
 
   @impl true
-  def handle_info({:gun_error, _,   _, reason},       state), do: handle_gun_error(reason, state)
-  @impl true
-  def handle_info({:gun_error, _,      reason},       state), do: handle_gun_error(reason, state)
+  def handle_info(
+        {:gun_error, pid, ref, reason},
+        %State{conn_pid: pid, stream_ref: ref} = state
+      )
+      when is_pid(pid),
+      do: handle_gun_error(reason, state)
+
+  def handle_info({:gun_error, pid, reason}, %State{conn_pid: pid} = state) when is_pid(pid),
+    do: handle_gun_error(reason, state)
+
+  def handle_info({:gun_error, _pid, _ref, _reason}, state), do: {:noreply, [], state}
+  def handle_info({:gun_error, _pid, _reason}, state), do: {:noreply, [], state}
+
   @impl true
   def handle_info({:gun_down,  pid, _, reason, _},    state), do: handle_gun_down(pid, reason, state)
   @impl true
@@ -148,7 +177,19 @@ defmodule OffBroadwayWebSocket.Producer do
   def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, [], state}
   def handle_info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
 
+  def handle_info({:timeout, timer, :upgrade_timeout}, %State{upgrade_timer: timer} = state)
+      when is_reference(timer) do
+    Logger.error("[#{@me}] WebSocket upgrade timed out")
+    Telemetry.fail(state, :upgrade_timeout)
+    retry_failed_attempt(state)
+  end
+
+  def handle_info({:timeout, _timer, :upgrade_timeout}, state), do: {:noreply, [], state}
+
   def handle_info(:check_timeout, %State{conn_pid: nil} = state), do: {:noreply, [], state}
+
+  def handle_info(:check_timeout, %State{upgrade_timer: timer} = state) when is_reference(timer),
+    do: {:noreply, [], state}
 
   def handle_info(:check_timeout, state) do
     if stale_connection?(state.last_msg_dt, state.ws_timeout) do
@@ -184,9 +225,8 @@ defmodule OffBroadwayWebSocket.Producer do
         new_state =
           state
           |> State.reset_frame_handler_state()
-          |> Map.merge(%{ws_retry_opts: state.ws_init_retry_opts})
           |> Map.merge(conn_state)
-          |> monitor_attempt()
+          |> start_attempt()
         {:ok, new_state}
 
       {:error, reason} ->
@@ -199,10 +239,15 @@ defmodule OffBroadwayWebSocket.Producer do
     end
   end
 
-  defp monitor_attempt(%State{conn_pid: pid} = state) when is_pid(pid),
-    do: %{state | conn_monitor: Process.monitor(pid)}
+  defp start_attempt(%State{conn_pid: pid} = state) when is_pid(pid) do
+    %{
+      state
+      | conn_monitor: Process.monitor(pid),
+        upgrade_timer: :erlang.start_timer(state.upgrade_timeout, self(), :upgrade_timeout)
+    }
+  end
 
-  defp monitor_attempt(state), do: state
+  defp start_attempt(state), do: state
 
   @spec dispatch_events(State.t()) :: {:noreply, list(any()), State.t()}
   defp dispatch_events(%State{total_demand: d, queue_size: q} = state) when d > 0 and q > 0 do
@@ -289,9 +334,10 @@ defmodule OffBroadwayWebSocket.Producer do
   end
 
   defp mark_connection_ready(%State{} = state) do
+    Process.cancel_timer(state.upgrade_timer)
     Telemetry.success(state)
     schedule_timeout_if_needed(state)
-    %State{state | last_msg_dt: DateTime.utc_now()}
+    %State{state | upgrade_timer: nil, last_msg_dt: DateTime.utc_now()}
   end
 
   defp schedule_timeout_if_needed(%State{ws_timeout: nil}), do: :ok
@@ -305,9 +351,7 @@ defmodule OffBroadwayWebSocket.Producer do
     Logger.error("[#{@me}] websocket bootstrap failed: #{inspect(reason)}")
     Telemetry.fail(state, {:bootstrap_failure, reason})
 
-    updated_ws_retry_opts = state.ws_retry_fun.(state.ws_retry_opts)
-
-    retire_and_reconnect(%{state | ws_retry_opts: updated_ws_retry_opts})
+    retry_failed_attempt(state)
   end
 
   defp frame_handler_failed(reason, %State{} = state) do
@@ -379,15 +423,39 @@ defmodule OffBroadwayWebSocket.Producer do
   end
 
   defp retire_attempt(state) do
+    if state.upgrade_timer, do: Process.cancel_timer(state.upgrade_timer)
     if state.conn_monitor, do: Process.demonitor(state.conn_monitor, [:flush])
-    if is_pid(state.conn_pid), do: :gun.shutdown(state.conn_pid)
-    %{state | conn_pid: nil, conn_monitor: nil, stream_ref: nil}
+    close_attempt(state)
+
+    %{
+      state
+      | conn_pid: nil,
+        conn_monitor: nil,
+        stream_ref: nil,
+        upgrade_timer: nil
+    }
   end
+
+  defp close_attempt(%State{conn_pid: pid, upgrade_timer: timer}) when is_pid(pid) do
+    if is_reference(timer) and Client.adapter() == Client do
+      Client.abort_attempt(pid)
+    else
+      :gun.shutdown(pid)
+    end
+  end
+
+  defp close_attempt(%State{}), do: :ok
 
   defp handle_gun_error(reason, state) do
     Logger.error("[#{@me}] gun connection error: #{inspect(reason)}")
     Telemetry.fail(state, reason)
-    {:noreply, [], state}
+
+    if state.upgrade_timer, do: retry_failed_attempt(state), else: {:noreply, [], state}
+  end
+
+  defp retry_failed_attempt(state) do
+    updated_ws_retry_opts = state.ws_retry_fun.(state.ws_retry_opts)
+    retire_and_reconnect(%{state | ws_retry_opts: updated_ws_retry_opts})
   end
 
   defp with_frame_handler_state(state, new_handler_state) do
