@@ -32,9 +32,62 @@ defmodule OffBroadwayWebSocket.ClientTransportTest do
              first_bytes("ws", %{transport: :tls})
   end
 
+  for supervise <- [true, false] do
+    test "await timeout releases a stalled TLS socket with supervise: #{supervise}" do
+      {listener, port} = listen()
+
+      peer =
+        Task.async(fn ->
+          assert {:ok, socket} = :gen_tcp.accept(listener, @timeout)
+          assert {:ok, <<22, 3, _minor, length::16>>} = :gen_tcp.recv(socket, 5, @timeout)
+          assert {:ok, <<1, _rest::binary>>} = :gen_tcp.recv(socket, length, @timeout)
+          # OTP can send a complete or partial TLS alert before closing the socket.
+          deadline = System.monotonic_time(:millisecond) + @timeout
+          assert :closed = receive_eof(socket, deadline)
+        end)
+
+      assert {:error, :timeout} =
+               Client.connect(
+                 "wss://127.0.0.1:#{port}",
+                 "/socket",
+                 %{supervise: unquote(supervise), tls_opts: [verify: :verify_none]},
+                 100
+               )
+
+      Task.await(peer, @timeout)
+    end
+
+    test "synchronous upgrade failure releases the socket with supervise: #{supervise}" do
+      {listener, port} = listen()
+
+      assert {:invalid_request_line, :path, _} =
+               catch_error(
+                 Client.connect(
+                   "ws://127.0.0.1:#{port}",
+                   "/invalid\r\n",
+                   %{supervise: unquote(supervise)},
+                   @timeout
+                 )
+               )
+
+      assert {:ok, socket} = :gen_tcp.accept(listener, @timeout)
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, @timeout)
+    end
+  end
+
+  defp receive_eof(socket, deadline) do
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+
+    case :gen_tcp.recv(socket, 0, remaining) do
+      {:ok, _bytes} when remaining > 0 -> receive_eof(socket, deadline)
+      {:ok, _bytes} -> {:error, :timeout}
+      {:error, :closed} -> :closed
+      {:error, _reason} = error -> error
+    end
+  end
+
   defp first_bytes(scheme, gun_opts) do
-    assert {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
-    assert {:ok, port} = :inet.port(listener)
+    {listener, port} = listen()
 
     peer =
       Task.async(fn ->
@@ -53,5 +106,11 @@ defmodule OffBroadwayWebSocket.ClientTransportTest do
     )
 
     Task.await(peer, @timeout)
+  end
+
+  defp listen do
+    assert {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    assert {:ok, port} = :inet.port(listener)
+    {listener, port}
   end
 end

@@ -35,6 +35,28 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     end
   end
 
+  defmodule DelayedGunOpen do
+    @behaviour :gun_event
+
+    @impl true
+    def init(_event, {test_pid, tag} = state) do
+      send(test_pid, {:opening_gun, tag, self()})
+
+      receive do
+        {:finish_open, ^tag} -> state
+      after
+        3_000 -> raise "timed out waiting to finish opening Gun"
+      end
+    end
+
+    for {name, 2} <- :gun_event.behaviour_info(:callbacks), name != :init do
+      @impl true
+      def unquote(name)(event, state) do
+        :gun_default_event_h.unquote(name)(event, state)
+      end
+    end
+  end
+
   setup do
     previous_client = Application.fetch_env(:off_broadway_websocket, :client)
     Application.delete_env(:off_broadway_websocket, :client)
@@ -77,6 +99,199 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
     end
   end
 
+  test "producer rejects Gun transport retry options before opening a connection" do
+    Process.flag(:trap_exit, true)
+
+    :meck.new(:gun, [:non_strict, :no_link])
+    on_exit(fn -> :meck.unload(:gun) end)
+    :meck.expect(:gun, :open, fn _, _, _ -> {:error, :unexpected_connection_attempt} end)
+
+    for {key, value} <- [retry: 1, retry_fun: fn _, _ -> %{retries: 0, timeout: 1} end] do
+      assert {:error, {:invalid_gun_options, message}} =
+               Producer.start_link(
+                 url: "ws://127.0.0.1",
+                 path: "/socket",
+                 gun_opts: %{key => value}
+               )
+
+      assert message =~ "gun_opts[:#{key}]"
+    end
+
+    assert :meck.num_calls(:gun, :open, 3) == 0
+  end
+
+  test "a transport drop during upgrade uses the producer delay and refreshes headers once" do
+    {listener, url} = listen()
+    test_pid = self()
+    delay = 250
+
+    producer =
+      start_supervised!({Producer,
+       [
+         url: url,
+         path: "/socket",
+         gun_opts: %{http_opts: %{closing_timeout: 100}},
+         ws_retry_opts: %{delay: delay, retries_left: 2, max_retries: 2},
+         headers_fn: fn ->
+           token = Integer.to_string(System.unique_integer([:positive]))
+           send(test_pid, {:headers_resolved, token, System.monotonic_time(:millisecond)})
+           [{"authorization", token}]
+         end
+       ]})
+
+    {socket, headers} = accept_upgrade(listener)
+    assert_receive {:headers_resolved, first_token, _}, @timeout
+    assert headers["authorization"] == first_token
+    %{conn_pid: first_gun} = producer_state(producer)
+    monitor = Process.monitor(first_gun)
+
+    dropped_at = System.monotonic_time(:millisecond)
+    :ok = :gen_tcp.close(socket)
+
+    {replacement_socket, replacement_headers} = accept_upgrade(listener)
+    assert_receive {:headers_resolved, replacement_token, attempted_at}, @timeout
+    assert attempted_at - dropped_at >= delay - 10
+    assert replacement_token != first_token
+    assert replacement_headers["authorization"] == replacement_token
+    assert_receive {:DOWN, ^monitor, :process, ^first_gun, _}, @timeout
+    assert {:error, :timeout} = :gen_tcp.accept(listener, delay)
+    refute_receive {:headers_resolved, _, _}, 0
+    stop_supervised!(Producer)
+    assert {:error, :closed} = :gen_tcp.recv(replacement_socket, 0, @timeout)
+  end
+
+  for supervise <- [true, false] do
+    test "preserves linked callback child failures (supervise: #{supervise})" do
+      {listener, url} = listen()
+      tag = make_ref()
+
+      producer =
+        start_supervised!(
+          {Producer,
+           [
+             url: url,
+             path: "/socket",
+             gun_opts: %{supervise: unquote(supervise)},
+             headers_fn: linked_headers(self(), tag)
+           ]},
+          restart: :temporary
+        )
+
+      monitor = Process.monitor(producer)
+      {_socket, _headers} = accept_upgrade(listener)
+      assert_receive {:headers_child, ^tag, child}, @timeout
+      send(child, {:fail, tag})
+      assert_receive {:DOWN, ^monitor, :process, ^producer, :callback_child_failure}, @timeout
+    end
+
+    test "recovers from Gun exit without idle checks and cleans up on stop (supervise: #{supervise})" do
+      {listener, url} = listen()
+      test_pid = self()
+
+      producer =
+        start_supervised!({Producer,
+         [
+           url: url,
+           path: "/socket",
+           ws_timeout: nil,
+           gun_opts: %{
+             supervise: unquote(supervise),
+             retry: 0,
+             http_opts: %{closing_timeout: 100}
+           },
+           ws_retry_opts: %{delay: 40, retries_left: 2, max_retries: 2},
+           on_upgrade: {__MODULE__, :notify_upgrade, [test_pid]}
+         ]})
+
+      {socket, headers} = accept_upgrade(listener)
+      upgrade(socket, headers)
+      assert_receive :upgraded, @timeout
+      %{conn_pid: active_gun} = producer_state(producer)
+      Process.exit(active_gun, :kill)
+
+      {replacement_socket, _headers} = accept_upgrade(listener)
+      %{conn_pid: replacement_gun} = producer_state(producer)
+      assert replacement_gun != active_gun
+      assert Process.alive?(producer)
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, @timeout)
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+
+      monitor = Process.monitor(replacement_gun)
+      stop_supervised!(Producer)
+      assert_receive {:DOWN, ^monitor, :process, ^replacement_gun, _}, @timeout
+      assert {:error, :closed} = :gen_tcp.recv(replacement_socket, 0, @timeout)
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+    end
+  end
+
+  test "preserves a linked callback child failure during linked Gun startup" do
+    {_listener, url} = listen()
+    tag = make_ref()
+
+    producer =
+      start_supervised!(
+        {Producer,
+         [
+           url: url,
+           path: "/socket",
+           gun_opts: %{supervise: false, event_handler: {DelayedGunOpen, {self(), tag}}},
+           headers_fn: linked_headers(self(), tag)
+         ]},
+        restart: :temporary
+      )
+
+    monitor = Process.monitor(producer)
+    assert_receive {:headers_child, ^tag, child}, @timeout
+    assert_receive {:opening_gun, ^tag, gun}, @timeout
+    send(child, {:fail, tag})
+    deadline = System.monotonic_time(:millisecond) + @timeout
+    assert queued_callback_exit?(producer, child, deadline)
+    send(gun, {:finish_open, tag})
+
+    assert_receive {:DOWN, ^monitor, :process, ^producer, :callback_child_failure}, @timeout
+  end
+
+  test "a closing attempt cannot reclaim ownership while its WebSocket peer delays the reply" do
+    {listener, url} = listen()
+
+    producer =
+      start_supervised!({Producer,
+       [
+         url: url,
+         path: "/socket",
+         gun_opts: %{ws_opts: %{closing_timeout: 5_000}},
+         ws_retry_opts: %{delay: 40, retries_left: 2, max_retries: 2},
+         on_upgrade: {__MODULE__, :notify_upgrade, [self()]}
+       ]})
+
+    {socket, headers} = accept_upgrade(listener)
+    upgrade(socket, headers)
+    assert_receive :upgraded, @timeout
+    %{conn_pid: gun, stream_ref: stream} = producer_state(producer)
+    monitor = Process.monitor(gun)
+
+    # Trigger retirement with a real WebSocket that will await the peer's close reply.
+    send(producer, {:gun_ws, gun, stream, :close})
+    assert {:ok, <<0x88, 0x82, _masked_payload::binary-size(6)>>} =
+             :gen_tcp.recv(socket, 8, @timeout)
+
+    {replacement_socket, _headers} = accept_upgrade(listener)
+    %{conn_pid: replacement, stream_ref: replacement_stream} = producer_state(producer)
+    assert gun != replacement
+    assert Process.alive?(gun)
+
+    send(producer, {:gun_upgrade, gun, stream, ["websocket"], []})
+    send(producer, {:gun_ws, gun, stream, :close})
+    assert %{conn_pid: ^replacement, stream_ref: ^replacement_stream} = producer_state(producer)
+    refute_receive :upgraded, 0
+
+    assert :ok = :gen_tcp.send(socket, <<0x88, 0>>)
+    assert_receive {:DOWN, ^monitor, :process, ^gun, _}, @timeout
+    assert {:error, :closed} = :gen_tcp.recv(socket, 0, @timeout)
+    assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
+    assert {:error, :timeout} = :gen_tcp.recv(replacement_socket, 0, 0)
+  end
+
   test "the default Gun window delivers separate frames on outstanding demand" do
     assert_separate_frames([], false)
   end
@@ -86,20 +301,85 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
   end
 
   defp assert_separate_frames(opts, compression_requested?) do
+    {listener, url} = listen()
+    producer_opts = [url: url, path: "/socket"] ++ opts
+    producer = start_supervised!({Producer, producer_opts})
+    {socket, headers} = accept_upgrade(listener)
+    :ok = :gen_tcp.close(listener)
+
+    extensions = Map.get(headers, "sec-websocket-extensions", "")
+    assert String.contains?(extensions, "permessage-deflate") == compression_requested?
+    upgrade(socket, headers)
+
+    start_supervised!({Consumer, {producer, self()}})
+
+    assert :ok = :gen_tcp.send(socket, <<0x81, 5, "first">>)
+    assert_receive {:events, ["first"]}, @timeout
+    assert :ok = :gen_tcp.send(socket, <<0x81, 6, "second">>)
+    assert_receive {:events, ["second"]}, @timeout
+  end
+
+  def notify_upgrade(test_pid) do
+    send(test_pid, :upgraded)
+    {:ok, []}
+  end
+
+  defp linked_headers(test_pid, tag) do
+    fn ->
+      child =
+        spawn_link(fn ->
+          receive do
+            {:fail, ^tag} -> exit(:callback_child_failure)
+          end
+        end)
+
+      send(test_pid, {:headers_child, tag, child})
+      []
+    end
+  end
+
+  defp queued_callback_exit?(producer, child, deadline) do
+    case Process.info(producer, :messages) do
+      {:messages, messages} ->
+        cond do
+          {:EXIT, child, :callback_child_failure} in messages ->
+            true
+
+          System.monotonic_time(:millisecond) >= deadline ->
+            false
+
+          true ->
+            Process.sleep(5)
+            queued_callback_exit?(producer, child, deadline)
+        end
+
+      nil ->
+        false
+    end
+  end
+
+  defp producer_state(producer) do
+    %GenStage{state: state} = :sys.get_state(producer)
+    state
+  end
+
+  defp listen do
     assert {:ok, listener} =
              :gen_tcp.listen(0, [:binary, active: false, packet: :line, ip: {127, 0, 0, 1}])
 
     assert {:ok, port} = :inet.port(listener)
-    producer_opts = [url: "ws://127.0.0.1:#{port}", path: "/socket"] ++ opts
-    producer = start_supervised!({Producer, producer_opts})
-    assert {:ok, socket} = :gen_tcp.accept(listener, @timeout)
-    :ok = :gen_tcp.close(listener)
+    {listener, "ws://127.0.0.1:#{port}"}
+  end
 
+  defp accept_upgrade(listener) do
+    assert {:ok, socket} = :gen_tcp.accept(listener, @timeout)
     assert {:ok, "GET /socket HTTP/1.1\r\n"} = :gen_tcp.recv(socket, 0, @timeout)
     headers = read_headers(socket, %{})
-    extensions = Map.get(headers, "sec-websocket-extensions", "")
-    assert String.contains?(extensions, "permessage-deflate") == compression_requested?
+    :ok = :inet.setopts(socket, packet: :raw)
+    {socket, headers}
+  end
 
+  defp upgrade(socket, headers) do
     key = Map.fetch!(headers, "sec-websocket-key")
     accept = :crypto.hash(:sha, key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11") |> Base.encode64()
 
@@ -112,13 +392,6 @@ defmodule OffBroadwayWebSocket.ProducerTransportTest do
                accept,
                "\r\n\r\n"
              ])
-
-    start_supervised!({Consumer, {producer, self()}})
-
-    assert :ok = :gen_tcp.send(socket, <<0x81, 5, "first">>)
-    assert_receive {:events, ["first"]}, @timeout
-    assert :ok = :gen_tcp.send(socket, <<0x81, 6, "second">>)
-    assert_receive {:events, ["second"]}, @timeout
   end
 
   defp read_headers(socket, headers) do

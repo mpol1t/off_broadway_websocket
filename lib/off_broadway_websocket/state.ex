@@ -18,7 +18,7 @@ defmodule OffBroadwayWebSocket.State do
   - **message_queue** – Internal buffer for frames before dispatch.
   - **ws_init_retry_opts**, **ws_retry_opts** – Retry parameters for reconnect logic.
   - **ws_retry_fun** – Function computing delays and next-state.
-  - **pid**, **conn_pid**, **stream_ref** – Process and stream tracking.
+  - **pid**, **conn_pid**, **conn_monitor**, **stream_ref** – Process and stream tracking.
   - **last_msg_dt**, **queue_size**, **total_demand** – Monitoring and backpressure.
   """
 
@@ -56,6 +56,7 @@ defmodule OffBroadwayWebSocket.State do
     # runtime state
     pid:                nil,
     conn_pid:           nil,
+    conn_monitor:       nil,
     stream_ref:         nil,
     message_queue:      :queue.new(),
     last_msg_dt:        nil,
@@ -95,6 +96,7 @@ defmodule OffBroadwayWebSocket.State do
           ws_retry_fun:       (retry_opts() -> retry_opts()),
           pid:                pid() | nil,
           conn_pid:           pid() | nil,
+          conn_monitor:       reference() | nil,
           stream_ref:         reference() | nil,
           last_msg_dt:        DateTime.t() | nil,
           queue_size:         non_neg_integer(),

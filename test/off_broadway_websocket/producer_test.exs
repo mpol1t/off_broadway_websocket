@@ -63,9 +63,9 @@ defmodule OffBroadwayWebSocket.ProducerTest do
   setup :verify_on_exit!
 
   describe "init/1" do
-    test "passes finite flow to a custom client" do
+    test "passes Gun options through to a custom client" do
       test_pid = self()
-      gun_opts = %{ws_opts: %{flow: 1}}
+      gun_opts = %{ws_opts: %{flow: 1}, retry: 1, retry_fun: fn _, _ -> %{} end}
 
       expect(OffBroadwayWebSocket.MockClient, :connect, fn _url, _path, opts, _await, _headers ->
         send(test_pid, {:custom_client_options, opts})
@@ -99,6 +99,16 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "failed connection emits telemetry and schedules retry" do
       test_pid = self()
+      retry_opts = %{delay: 5_000, retries_left: 2, max_retries: 2}
+
+      opts =
+        Keyword.merge(@test_opts,
+          ws_retry_opts: retry_opts,
+          ws_retry_fun: fn opts ->
+            send(test_pid, {:retry_fun_called, opts})
+            %{opts | retries_left: 1, delay: 10_000}
+          end
+        )
 
       :telemetry.attach(
         :fail,
@@ -115,14 +125,18 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
       capture =
         capture_log(fn ->
-          {:ok, _pid} = Producer.start_link(@test_opts)
-          # allow the async :connect to happen
-          Process.sleep(50)
+          {:ok, pid} = Producer.start_link(opts)
+          assert_receive {:retry_fun_called, ^retry_opts}, 500
+          assert %GenStage{state: %{ws_retry_opts: %{retries_left: 1, delay: 10_000}}} =
+                   :sys.get_state(pid)
+
+          GenStage.stop(pid)
         end)
 
       assert capture =~ "connect failed: :fail"
       assert capture =~ "reconnecting in"
       assert_receive {:failed, %{count: 1}, %{reason: :fail}}, 500
+      refute_receive {:retry_fun_called, _}, 0
 
       :telemetry.detach(:fail)
     end
@@ -145,7 +159,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "schedules timeout when ws_timeout set" do
       conn = self()
-      state = %{State.new(@test_opts) | ws_timeout: 100, pid: self()}
+      state = %{State.new(@test_opts) | ws_timeout: 100, pid: self(), conn_pid: conn, stream_ref: :ref}
 
       capture =
         capture_log(fn ->
@@ -166,7 +180,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "does not schedule timeout when ws_timeout nil" do
       conn = self()
-      state = %{State.new(@test_opts) | ws_timeout: nil, pid: self()}
+      state = %{State.new(@test_opts) | ws_timeout: nil, pid: self(), conn_pid: conn, stream_ref: :ref}
 
       capture =
         capture_log(fn ->
@@ -195,6 +209,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self()
       }
 
@@ -237,6 +253,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self()
       }
 
@@ -286,6 +304,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self(),
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
       }
@@ -339,6 +359,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self(),
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
       }
@@ -395,6 +417,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self(),
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
       }
@@ -451,6 +475,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self(),
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
       }
@@ -511,6 +537,8 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self(),
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
       }
@@ -555,6 +583,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "reconnect reruns on_upgrade" do
       conn = self()
+      replacement = make_ref()
       state = %{
         State.new(
           Keyword.merge(@test_opts,
@@ -562,13 +591,17 @@ defmodule OffBroadwayWebSocket.ProducerTest do
           )
         )
         | ws_timeout: nil,
+          conn_pid: conn,
+          stream_ref: :ref,
           pid: self(),
           ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
       }
 
       :meck.new(:gun, [:non_strict])
 
-      :meck.expect(:gun, :ws_send, fn ^conn, :ref, {:text, "subscribe-1"} ->
+      :meck.expect(:gun, :shutdown, fn ^conn -> :ok end)
+
+      :meck.expect(:gun, :ws_send, fn ^conn, _, {:text, "subscribe-1"} ->
         send(self(), {:ws_send, {:text, "subscribe-1"}})
         :ok
       end)
@@ -587,13 +620,20 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
       assert disconnected_state.conn_pid == nil
 
+      next_attempt = %{disconnected_state | conn_pid: conn, stream_ref: replacement}
+
+      assert {:noreply, [], ^next_attempt} =
+               Producer.handle_info({:gun_upgrade, conn, :ref, ["websocket"], []}, next_attempt)
+
+      refute_receive {:on_upgrade_called, _}, 0
+
       {:noreply, [], reconnected_state} =
         Producer.handle_info(
-          {:gun_upgrade, conn, :ref, ["websocket"], []},
-          disconnected_state
+          {:gun_upgrade, conn, replacement, ["websocket"], []},
+          next_attempt
         )
 
-      assert reconnected_state.conn_pid == conn
+      assert reconnected_state.stream_ref == replacement
       assert_receive {:on_upgrade_called, [{:text, "subscribe-1"}]}, 200
       assert_receive {:ws_send, {:text, "subscribe-1"}}, 200
 
@@ -603,13 +643,13 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
   describe "handle_info(:gun_response)" do
     test "logs and returns correct values" do
-      state = %{State.new(@test_opts) | pid: self()}
+      state = %{State.new(@test_opts) | pid: self(), conn_pid: self(), stream_ref: :ref}
 
       capture = capture_log(
         fn ->
            {:stop, {:handshake_failure, {400, ["returned_headers"]}}, _state} =
              Producer.handle_info(
-               {:gun_response, nil, :ref, :nofin, 400, ["returned_headers"]}, state
+               {:gun_response, self(), :ref, :nofin, 400, ["returned_headers"]}, state
              ) 
         end
       )
@@ -618,13 +658,13 @@ defmodule OffBroadwayWebSocket.ProducerTest do
     end
 
     test "handles :fin handshake failures deterministically" do
-      state = %{State.new(@test_opts) | pid: self()}
+      state = %{State.new(@test_opts) | pid: self(), conn_pid: self(), stream_ref: :ref}
 
       capture =
         capture_log(fn ->
           assert {:stop, {:handshake_failure, {401, ["returned_headers"]}}, _state} =
                    Producer.handle_info(
-                     {:gun_response, nil, :ref, :fin, 401, ["returned_headers"]},
+                     {:gun_response, self(), :ref, :fin, 401, ["returned_headers"]},
                      state
                    )
         end)
@@ -788,7 +828,35 @@ defmodule OffBroadwayWebSocket.ProducerTest do
   end
 
   describe "handle_info(:gun_down)" do
-    test "logs and emits telemetry, schedules reconnect (no shutdown called here)" do
+    for first <- [:transport, :process] do
+      test "schedules one replacement when #{first} loss arrives first" do
+        pid = self()
+        monitor = make_ref()
+        state = %{
+          State.new(@test_opts)
+          | conn_pid: pid,
+            conn_monitor: monitor,
+            stream_ref: make_ref(),
+            ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}
+        }
+
+        transport_down = {:gun_down, pid, :ws, :closed, []}
+        process_down = {:DOWN, monitor, :process, pid, :closed}
+
+        {first, second} =
+          if unquote(first) == :transport,
+            do: {transport_down, process_down},
+            else: {process_down, transport_down}
+
+        assert {:noreply, [], retired} = Producer.handle_info(first, state)
+        assert %{conn_pid: nil, conn_monitor: nil, stream_ref: nil} = retired
+        assert {:noreply, [], ^retired} = Producer.handle_info(second, retired)
+        assert_receive :connect, 200
+        refute_receive :connect, 30
+      end
+    end
+
+    test "logs and emits telemetry and schedules reconnect" do
       conn = self()
       pid = self()
 
@@ -799,7 +867,6 @@ defmodule OffBroadwayWebSocket.ProducerTest do
         nil
       )
 
-      # No meck here — producer doesn't call :gun.shutdown on :gun_down
       state = %{State.new(@test_opts) | conn_pid: conn, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
 
       capture =
@@ -858,6 +925,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
       state = %{
         State.new(@test_opts)
         | last_msg_dt: DateTime.utc_now(),
+          conn_pid: self(),
           ws_timeout: 100,
           pid: self()
       }
@@ -1000,7 +1068,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test ":close without payload clears conn and reconnects" do
       conn = self()
-      state = %{State.new(@test_opts) | conn_pid: conn, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
+      state = %{State.new(@test_opts) | conn_pid: conn, stream_ref: :ref, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
 
       capture =
         capture_log(fn ->
@@ -1018,7 +1086,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "{:close, payload} clears conn and reconnects" do
       conn = self()
-      state = %{State.new(@test_opts) | conn_pid: conn, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
+      state = %{State.new(@test_opts) | conn_pid: conn, stream_ref: :ref, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
 
       capture =
         capture_log(fn ->
@@ -1036,7 +1104,7 @@ defmodule OffBroadwayWebSocket.ProducerTest do
 
     test "{:close, code, reason} clears conn and reconnects" do
       conn = self()
-      state = %{State.new(@test_opts) | conn_pid: conn, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
+      state = %{State.new(@test_opts) | conn_pid: conn, stream_ref: :ref, ws_retry_opts: %{delay: 5, retries_left: 1, max_retries: 1}}
 
       capture =
         capture_log(fn ->
